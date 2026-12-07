@@ -160,6 +160,9 @@ class VeloFrameApp {
       simFpsControl: document.getElementById('sim-fps-control'),
       sliderSimFps: document.getElementById('slider-sim-fps'),
       valSimFps: document.getElementById('val-sim-fps'),
+      btnSimFpsDown: document.getElementById('btn-sim-fps-down'),
+      btnSimFpsUp: document.getElementById('btn-sim-fps-up'),
+      simFpsHintBtns: Array.from(document.querySelectorAll('[data-sim-fps]')),
 
       selectRightMode: document.getElementById('select-right-mode'),
       selectLeftMode: document.getElementById('select-left-mode'),
@@ -396,17 +399,26 @@ class VeloFrameApp {
       btn.addEventListener('click', () => {
         this.rateMode = btn.dataset.rate;
         this.dom.rateBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        this._resetFpsMeters();
         this._updateBadges();
         if (this._isRifeActive()) this._scheduleRifeForCurrentPair(true);
       });
     });
 
-    // Simulated source FPS slider
+    // Simulated source FPS slider, +/- fine steppers, and quick-pick preset chips
     this.dom.sliderSimFps.addEventListener('input', () => {
-      this.simulatedSourceFps = parseInt(this.dom.sliderSimFps.value, 10);
-      this.dom.valSimFps.textContent = `${this.simulatedSourceFps} FPS`;
-      this.lastSynthFrameIdx = Math.floor(this.simTimeSec * this.simulatedSourceFps);
-      this._updateBadges();
+      this._setSimulatedSourceFps(parseInt(this.dom.sliderSimFps.value, 10));
+    });
+    this.dom.btnSimFpsDown?.addEventListener('click', () => {
+      this._setSimulatedSourceFps(this.simulatedSourceFps - 1);
+    });
+    this.dom.btnSimFpsUp?.addEventListener('click', () => {
+      this._setSimulatedSourceFps(this.simulatedSourceFps + 1);
+    });
+    this.dom.simFpsHintBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this._setSimulatedSourceFps(parseInt(btn.dataset.simFps, 10));
+      });
     });
 
     const getBuiltinVeloModel = () => {
@@ -800,11 +812,28 @@ class VeloFrameApp {
     this.dom.synthStatusWrap.hidden = false;
     this.dom.btnExportFile.disabled = !this.loadedVideoUrl;
 
+    this.currentAlpha = 0;
+    this.manualAlpha = 0;
+    this.rife.resetSnapshots();
     this.engine.resetTemporalState();
+    this._resetFpsMeters();
     this._applyVideoFillMode();
     if (this.engine.framePairCount === 0) this._seedSyntheticPair();
     this._updateBadges();
     this._syncFullscreenDock();
+  }
+
+  _setSimulatedSourceFps(fps) {
+    const clamped = Math.max(5, Math.min(30, Math.round(Number(fps) || 20)));
+    this.simulatedSourceFps = clamped;
+    this.dom.sliderSimFps.value = String(clamped);
+    this.dom.valSimFps.textContent = `${clamped} FPS`;
+    this.dom.simFpsHintBtns.forEach((b) => {
+      b.classList.toggle('active', parseInt(b.dataset.simFps, 10) === clamped);
+    });
+    this.lastSynthFrameIdx = Math.floor(this.simTimeSec * this.simulatedSourceFps);
+    this._resetFpsMeters();
+    this._updateBadges();
   }
 
   async _handleLoadRifeSource(source, displayName) {
@@ -1203,14 +1232,19 @@ class VeloFrameApp {
   }
 
   _quantizeAlpha(rawAlpha, srcFps) {
-    const mult = this._getTargetMultiplier(srcFps);
+    const clamped = Math.min(0.9999, Math.max(0, rawAlpha));
     if (this.rateMode === '2x' || this.rateMode === '3x' || this.rateMode === '4x') {
-      const steps = Math.round(mult);
-      return Math.floor(Math.min(0.9999, Math.max(0, rawAlpha)) * steps) / steps;
+      const steps = Math.round(this._getTargetMultiplier(srcFps));
+      return Math.floor(clamped * steps) / steps;
     }
-    // Target FPS mode (60/120 FPS): smooth continuous sub-frame phase paced to target rate
-    const steps = Math.max(1, Math.round(mult));
-    return Math.floor(Math.min(0.9999, Math.max(0, rawAlpha)) * steps) / steps;
+    // Target FPS mode (60/120 FPS): keep full wall-clock smoothness even in slow-motion!
+    if (this.rateMode === '120fps' && !this._isRifeActive()) {
+      return clamped;
+    }
+    const targetFps = this.rateMode === '120fps' ? 120 : 60;
+    const effSrcFps = Math.max(1, srcFps * this.playbackSpeed);
+    const steps = Math.max(1, Math.round(targetFps / effSrcFps));
+    return Math.floor(clamped * steps) / steps;
   }
 
   _updateBadges() {
@@ -1239,14 +1273,23 @@ class VeloFrameApp {
     if (this.dom.fpsOverlayVal && this.dom.fpsOverlayMs && this.dom.fpsOverlayDot) {
       if (!this.isPlaying) {
         this.dom.fpsOverlayVal.textContent = 'PAUSED';
-        this.dom.fpsOverlayMs.textContent = this.actualRenderFps > 0.05
-          ? `last ${this.actualRenderFps.toFixed(1)} FPS`
+        this.dom.fpsOverlayMs.textContent = this.actualUniqueFps > 0.05
+          ? `last ${this.actualUniqueFps.toFixed(1)} FPS`
           : `target ${targetOutFps} FPS`;
         this.dom.fpsOverlayDot.className = 'fps-dot';
       } else if (this.actualRenderFps > 0.05) {
-        this.dom.fpsOverlayVal.textContent = `${this.actualRenderFps.toFixed(1)} FPS`;
-        this.dom.fpsOverlayMs.textContent = `${this.actualRenderMs.toFixed(1)}ms`;
-        const tier = this.actualRenderFps >= 54 ? 'good' : (this.actualRenderFps >= 29 ? 'warn' : 'slow');
+        const displayOut = this.actualUniqueFps > 0.05 ? this.actualUniqueFps : this.actualRenderFps;
+        const displayHz = this.actualRenderFps;
+        this.dom.fpsOverlayVal.textContent = `${displayOut.toFixed(1)} FPS`;
+        if (displayHz > displayOut * 1.18) {
+          this.dom.fpsOverlayMs.textContent = `${Math.round(displayHz)}Hz`;
+        } else {
+          this.dom.fpsOverlayMs.textContent = `${this.actualRenderMs.toFixed(1)}ms`;
+        }
+        const expectedOut = Math.min(displayHz, targetOutFps * (this.rateMode.endsWith('fps') ? 1 : this.playbackSpeed));
+        const tier = displayOut >= Math.min(54, expectedOut * 0.88)
+          ? 'good'
+          : (displayOut >= 24 ? 'warn' : 'slow');
         this.dom.fpsOverlayDot.className = `fps-dot ${tier}`;
       } else {
         this.dom.fpsOverlayVal.textContent = '-- FPS';
@@ -1451,17 +1494,18 @@ class VeloFrameApp {
     const targetOutFps = Math.round(srcFps * targetMult);
 
     const dispSrcFps = this.isPlaying && this.actualSrcFps > 0.05 ? this.actualSrcFps : srcFps * this.playbackSpeed;
-    const dispOutFps = this.isPlaying && this.actualRenderFps > 0.05 ? this.actualRenderFps : targetOutFps;
+    const measuredOut = this.actualUniqueFps > 0.05 ? this.actualUniqueFps : this.actualRenderFps;
+    const dispOutFps = this.isPlaying && measuredOut > 0.05 ? measuredOut : targetOutFps;
     const dispMult = dispSrcFps > 0.05 ? dispOutFps / dispSrcFps : targetMult;
 
     this.dom.telSrcFps.textContent = formatFps(dispSrcFps);
-    this.dom.telOutFps.textContent = this.isPlaying && this.actualRenderFps > 0.05
-      ? this.actualRenderFps.toFixed(1)
+    this.dom.telOutFps.textContent = this.isPlaying && measuredOut > 0.05
+      ? measuredOut.toFixed(1)
       : String(targetOutFps);
     this.dom.telMult.textContent = `${dispMult.toFixed(1)}×`;
     if (this.dom.fsFpsReadout) {
-      const outStr = this.isPlaying && this.actualRenderFps > 0.05
-        ? this.actualRenderFps.toFixed(1)
+      const outStr = this.isPlaying && measuredOut > 0.05
+        ? measuredOut.toFixed(1)
         : String(targetOutFps);
       this.dom.fsFpsReadout.textContent = `${formatFps(dispSrcFps)} → ${outStr} FPS`;
     }

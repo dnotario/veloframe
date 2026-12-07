@@ -88,7 +88,7 @@ export class UpscalerEngine {
     this.params = {
       staticThresh: 0.018,
       staticLockStrength: 1.0,
-      sceneCutThreshold: 0.145,
+      sceneCutThreshold: 0.065,
       sharpness: 0.40,
       searchRadius: 2,
       leftMode: INTERP_MODES.original,
@@ -512,6 +512,21 @@ export class UpscalerEngine {
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
     }
+    const zeroFlow = this.useFloatFlow ? 0.0 : 0.5;
+    for (const rt of [
+      this.rtFlowFwdFiltered,
+      this.rtFlowBwdFiltered,
+      this.rtQFlowFwdFiltered,
+      this.rtQFlowBwdFiltered,
+      this.rtMemcTileA,
+      this.rtMemcTileB,
+    ]) {
+      if (!rt) continue;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, rt.fbo);
+      gl.viewport(0, 0, rt.width, rt.height);
+      gl.clearColor(zeroFlow, zeroFlow, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   }
 
@@ -847,7 +862,7 @@ export class UpscalerEngine {
       const { mad, blockRatio } = opts.sceneDiff;
       this.telemetry.sceneMAD = mad;
       this.telemetry.changedBlockRatio = blockRatio;
-      const cutNow = mad > this.params.sceneCutThreshold || blockRatio > 0.62;
+      const cutNow = mad > this.params.sceneCutThreshold || blockRatio > 0.38;
       if (cutNow && !this.telemetry.isSceneCut) {
         this.telemetry.sceneCutCount++;
       }
@@ -875,7 +890,7 @@ export class UpscalerEngine {
       this.telemetry.sceneMAD = mad;
       this.telemetry.changedBlockRatio = blockRatio;
 
-      const cutNow = mad > this.params.sceneCutThreshold || blockRatio > 0.62;
+      const cutNow = mad > this.params.sceneCutThreshold || blockRatio > 0.38;
       if (cutNow && !this.telemetry.isSceneCut) {
         this.telemetry.sceneCutCount++;
       }

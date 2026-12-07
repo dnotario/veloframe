@@ -205,7 +205,7 @@ export class RifeOnnxEngine {
             }
             const bMad = bDiff / (4 * 3 * 255);
             sumMad += bMad;
-            if (bMad > 0.14) changedBlocks++;
+            if (bMad > 0.06) changedBlocks++;
           }
         }
         this.lastSceneDiff = {

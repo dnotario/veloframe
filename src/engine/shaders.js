@@ -182,7 +182,7 @@ void main() {
   }
   mad /= 9.0;
   lumaShift /= 9.0;
-  float changed = step(0.11, mad);
+  float changed = step(0.055, mad);
   fragColor = vec4(mad, changed, lumaShift, 1.0);
 }
 `;

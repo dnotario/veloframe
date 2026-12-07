@@ -263,11 +263,20 @@
             <div id="sim-fps-control" class="control-row">
               <div class="control-label-row">
                 <label for="slider-sim-fps">Simulated Source FPS</label>
-                <span id="val-sim-fps" class="mono">20 FPS</span>
+                <div class="fps-step-inline">
+                  <button id="btn-sim-fps-down" class="mini-step-btn" type="button" aria-label="Decrease source FPS">−</button>
+                  <span id="val-sim-fps" class="mono">20 FPS</span>
+                  <button id="btn-sim-fps-up" class="mini-step-btn" type="button" aria-label="Increase source FPS">+</button>
+                </div>
               </div>
-              <input id="slider-sim-fps" type="range" min="10" max="30" step="2" value="20" />
-              <div class="range-hints mono">
-                <span>10</span><span>15</span><span>20</span><span>24</span><span>30</span>
+              <input id="slider-sim-fps" type="range" min="5" max="30" step="1" value="20" />
+              <div class="range-hints mono" role="group" aria-label="Quick source FPS presets">
+                <button class="hint-btn" data-sim-fps="10" type="button">10</button>
+                <button class="hint-btn" data-sim-fps="14" type="button">14</button>
+                <button class="hint-btn" data-sim-fps="15" type="button">15</button>
+                <button class="hint-btn active" data-sim-fps="20" type="button">20</button>
+                <button class="hint-btn" data-sim-fps="24" type="button">24</button>
+                <button class="hint-btn" data-sim-fps="30" type="button">30</button>
               </div>
             </div>
           </div>
@@ -351,9 +360,9 @@
             <div class="control-row">
               <div class="control-label-row">
                 <label for="slider-scenecut">Scene-Cut Threshold</label>
-                <span id="val-scenecut" class="mono">0.145</span>
+                <span id="val-scenecut" class="mono">0.065</span>
               </div>
-              <input id="slider-scenecut" type="range" min="0.06" max="0.30" step="0.005" value="0.145" />
+              <input id="slider-scenecut" type="range" min="0.03" max="0.25" step="0.005" value="0.065" />
             </div>
 
             <div class="control-row">
