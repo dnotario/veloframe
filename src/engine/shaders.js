@@ -479,6 +479,130 @@ void main() {
 `;
 }
 
+export const NEURAL_TILE_REDUCE_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uNeuralFlow;
+uniform vec2 uTileUvSize;
+out vec4 fragColor;
+
+// Fast 9-sample vector median (L1 distance) over a 24x24 tile -> robust against HUD border drag
+void main() {
+  vec2 samples[9];
+  int idx = 0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      vec2 suv = clamp(vUv + vec2(float(x), float(y)) * uTileUvSize * 0.30, vec2(0.0), vec2(1.0));
+      vec4 f = texture(uNeuralFlow, suv);
+      // Unified velocity v = f1 - f0 in full-res WebGL pixel units
+      samples[idx++] = f.zw - f.xy;
+    }
+  }
+  vec2 med = samples[4];
+  float bestD = 1e9;
+  for (int i = 0; i < 9; i++) {
+    float d = 0.0;
+    for (int j = 0; j < 9; j++) {
+      vec2 diff = samples[i] - samples[j];
+      d += abs(diff.x) + abs(diff.y);
+    }
+    if (d < bestD) {
+      bestD = d;
+      med = samples[i];
+    }
+  }
+  // Store (currentVx, currentVy, origMedianVx, origMedianVy)
+  fragColor = vec4(med, med);
+}
+`;
+
+export const NEURAL_TILE_REFINE_FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uTileFlow;
+uniform sampler2D uPrev;
+uniform sampler2D uCurr;
+uniform vec2 uResolution;
+uniform vec2 uTileUvSize;
+uniform float uAlpha;
+uniform int uPass; // 0 = neighbor propagation, 1 = coarse-to-fine diamond snap
+out vec4 fragColor;
+
+float evalTileSad(vec2 v) {
+  vec2 invRes = 1.0 / uResolution;
+  vec2 off0 = -uAlpha * v * invRes;
+  vec2 off1 = (1.0 - uAlpha) * v * invRes;
+  float sad = 0.0;
+  // 4x4 stratified native-res samples across the 24x24 tile (16 taps total)
+  for (int y = 0; y < 4; y++) {
+    float oy = (float(y) - 1.5) * 0.24 * uTileUvSize.y;
+    for (int x = 0; x < 4; x++) {
+      float ox = (float(x) - 1.5) * 0.24 * uTileUvSize.x;
+      vec2 suv = clamp(vUv + vec2(ox, oy), vec2(0.0), vec2(1.0));
+      vec3 c0 = texture(uPrev, clamp(suv + off0, vec2(0.0), vec2(1.0))).rgb;
+      vec3 c1 = texture(uCurr, clamp(suv + off1, vec2(0.0), vec2(1.0))).rgb;
+      vec3 d = abs(c0 - c1);
+      sad += d.r + d.g + d.b;
+    }
+  }
+  return sad * (1.0 / 16.0);
+}
+
+void main() {
+  vec4 cur = texture(uTileFlow, vUv);
+  vec2 bestV = cur.xy;
+  vec2 origV = cur.zw;
+  float bestCost = evalTileSad(bestV);
+
+  if (uPass == 0) {
+    // Neighbor tile propagation with Anti-Thin-Object-Erasure Guard
+    float tileMag = length(origV);
+    vec2 dirs[4] = vec2[4](
+      vec2(-uTileUvSize.x, 0.0),
+      vec2( uTileUvSize.x, 0.0),
+      vec2(0.0, -uTileUvSize.y),
+      vec2(0.0,  uTileUvSize.y)
+    );
+    for (int i = 0; i < 4; i++) {
+      vec2 cv = texture(uTileFlow, clamp(vUv + dirs[i], vec2(0.0), vec2(1.0))).xy;
+      bool allowed = (length(cv) > 1.0) || (tileMag < 1.5);
+      if (allowed) {
+        float c = evalTileSad(cv);
+        if (c + 0.006 < bestCost) {
+          bestCost = c;
+          bestV = cv;
+        }
+      }
+    }
+  } else {
+    // Coarse-to-fine velocity snap (+-4, 2, 1, 0.5, 0.25 full-res px)
+    float steps[5] = float[5](4.0, 2.0, 1.0, 0.5, 0.25);
+    vec2 dirs[4] = vec2[4](
+      vec2( 1.0,  0.0),
+      vec2(-1.0,  0.0),
+      vec2( 0.0,  1.0),
+      vec2( 0.0, -1.0)
+    );
+    for (int s = 0; s < 5; s++) {
+      float st = steps[s];
+      vec2 iterV = bestV;
+      for (int i = 0; i < 4; i++) {
+        vec2 cv = iterV + dirs[i] * st;
+        vec2 dv = cv - origV;
+        float reg = 0.0001 * dot(dv, dv);
+        float c = evalTileSad(cv) + reg;
+        if (c + 0.0004 < bestCost) {
+          bestCost = c;
+          bestV = cv;
+        }
+      }
+    }
+  }
+
+  fragColor = vec4(bestV, origV);
+}
+`;
+
 export function makeSynthesizeFrag(useFloatFlow) {
   return `${makeFlowCodecHeader(useFloatFlow)}
 in vec2 vUv;
@@ -492,6 +616,11 @@ uniform sampler2D uOcclusion;
 uniform sampler2D uStaticMask;
 uniform sampler2D uRifeTex;
 uniform int uHasRife;
+uniform sampler2D uNeuralFlow;
+uniform sampler2D uNeuralMask;
+uniform sampler2D uTileFlow;
+uniform int uHasNeuralFlow;
+uniform vec2 uTileUvSize;
 
 uniform vec2 uResolution;
 uniform float uAlpha;
@@ -651,21 +780,122 @@ vec3 sampleRifeCrisp(vec2 uv) {
   return clamp(base + (base - blur) * amt, mn, mx);
 }
 
+// Wide 9-tap rigid-block aperture (covers 7x7px = full character width) — immune to 1px barcode & hyphen aliasing!
+float patchSadRigid(vec2 uv, vec2 d0, vec2 d1) {
+  vec2 invRes = 1.0 / uResolution;
+  vec2 uv0 = uv + d0 * invRes;
+  vec2 uv1 = uv + d1 * invRes;
+  float s = 2.0 * l1Diff(texture(uPrev, clamp(uv0, 0.0, 1.0)).rgb, texture(uCurr, clamp(uv1, 0.0, 1.0)).rgb);
+  vec2 offs[8] = vec2[8](
+    vec2( 2.0,  0.0), vec2(-2.0,  0.0), vec2( 0.0,  2.0), vec2( 0.0, -2.0),
+    vec2( 3.0,  3.0), vec2(-3.0,  3.0), vec2( 3.0, -3.0), vec2(-3.0, -3.0)
+  );
+  for (int i = 0; i < 8; i++) {
+    vec2 o = offs[i] * invRes;
+    s += l1Diff(texture(uPrev, clamp(uv0 + o, 0.0, 1.0)).rgb, texture(uCurr, clamp(uv1 + o, 0.0, 1.0)).rgb);
+  }
+  return s * (1.0 / 10.0);
+}
+
+vec3 synthNeuralFlow(vec2 uv, float alpha) {
+  vec3 raw0 = texture(uPrev, uv).rgb;
+  vec3 raw1 = texture(uCurr, uv).rgb;
+  if (alpha <= 0.01) return raw0;
+  if (alpha >= 0.99) return raw1;
+
+  // 1. Read native-pixel-scaled RIFE neural bidirectional flow & occlusion mask
+  vec4 nf = texture(uNeuralFlow, uv);
+  vec2 bestD0 = nf.xy;
+  vec2 bestD1 = nf.zw;
+  vec2 rifeV = bestD1 - bestD0;
+  float rifeMag = length(rifeV);
+  float M = clamp(texture(uNeuralMask, uv).r, 0.0, 1.0);
+  float staticEdge = texture(uStaticMask, uv).r * uStaticLockStrength;
+
+  // Lock stationary static UI interiors (e.g. solid white navigation puck center & HUD panels)
+  float rawDiff = l1Diff(raw0, raw1);
+  if (rifeMag < 0.75 && rawDiff < 0.02) {
+    return mix(raw0, raw1, alpha);
+  }
+
+  // 2. Trust-region tile-coherent rigid-flow refinement (fixes RIFE's 0.5-3.5px UI text bias
+  //    while NEVER letting an unrelated distant tile teleport pixels or tear 1px barcodes/letters!)
+  float bestSad = patchSadRigid(uv, bestD0, bestD1);
+  vec2 tileOffs[5] = vec2[5](
+    vec2(0.0, 0.0),
+    vec2(-uTileUvSize.x, 0.0),
+    vec2( uTileUvSize.x, 0.0),
+    vec2(0.0, -uTileUvSize.y),
+    vec2(0.0,  uTileUvSize.y)
+  );
+  for (int i = 0; i < 5; i++) {
+    vec2 tv = texture(uTileFlow, clamp(uv + tileOffs[i], vec2(0.0), vec2(1.0))).xy;
+    // Trust region (<= 4.5 px from RIFE's neural flow) + Anti-Thin-Object-Erasure Guard
+    bool inTrust = length(tv - rifeV) <= 4.5;
+    bool allowed = inTrust && ((length(tv) > 1.0) || (rifeMag < 1.5) || (staticEdge > 0.65));
+    if (allowed) {
+      vec2 cd0 = -alpha * tv;
+      vec2 cd1 = (1.0 - alpha) * tv;
+      float csad = patchSadRigid(uv, cd0, cd1);
+      if (csad + 0.022 < bestSad) {
+        bestSad = csad;
+        bestD0 = cd0;
+        bestD1 = cd1;
+      }
+    }
+  }
+
+  // 3. Strict Static HUD Zero-Flow Lock (lossless static CarPlay/Android Auto chrome!)
+  if (staticEdge > 0.55) {
+    float zSad = patchSadRigid(uv, vec2(0.0), vec2(0.0));
+    if (zSad - 0.08 * staticEdge < bestSad) {
+      bestD0 = vec2(0.0);
+      bestD1 = vec2(0.0);
+    }
+  }
+
+  // 4. Full native-resolution clamped Catmull-Rom warping of source frames!
+  vec2 invRes = 1.0 / uResolution;
+  vec2 uv0 = uv + bestD0 * invRes;
+  vec2 uv1 = uv + bestD1 * invRes;
+  vec3 w0 = sampleSharp(uPrev, uv0);
+  vec3 w1 = sampleSharp(uCurr, uv1);
+
+  // 5. Symmetric Photometric Agreement Blending
+  float wdiff = l1Diff(w0, w1) * (1.0 / 3.0);
+  float agree = exp(-wdiff * 22.0);
+  float Meff = mix(M, 1.0 - alpha, agree);
+
+  // 6. Static-HUD Occlusion Visibility Gating (only against strong static HUD edges > 0.50!)
+  float occ0 = smoothstep(0.45, 0.85, texture(uStaticMask, clamp(uv0, 0.0, 1.0)).r * uStaticLockStrength);
+  float occ1 = smoothstep(0.45, 0.85, texture(uStaticMask, clamp(uv1, 0.0, 1.0)).r * uStaticLockStrength);
+  float nonHud = 1.0 - smoothstep(0.30, 0.70, staticEdge);
+  float wv0 = clamp(Meff, 0.02, 0.98) * (1.0 - 0.94 * occ0);
+  float wv1 = clamp(1.0 - Meff, 0.02, 0.98) * (1.0 - 0.94 * occ1);
+  float Mocc = wv0 / max(1e-4, wv0 + wv1);
+  Meff = mix(Meff, Mocc, nonHud);
+
+  // Guard out-of-bounds warps
+  if (uv0.x < 0.0 || uv0.x > 1.0 || uv0.y < 0.0 || uv0.y > 1.0) Meff = 0.0;
+  if (uv1.x < 0.0 || uv1.x > 1.0 || uv1.y < 0.0 || uv1.y > 1.0) Meff = 1.0;
+
+  return mix(w1, w0, Meff);
+}
+
 vec3 synthRife(vec2 uv, float alpha) {
-  if (uHasRife == 0) return synthUIAware(uv, alpha);
   if (uIsSceneCut > 0.5) {
     return (alpha < 0.5) ? texture(uPrev, uv).rgb : texture(uCurr, uv).rgb;
   }
+  if (uHasNeuralFlow == 1) return synthNeuralFlow(uv, alpha);
+  if (uHasRife == 0) return synthUIAware(uv, alpha);
+
   vec3 raw0 = texture(uPrev, uv).rgb;
   vec3 raw1 = texture(uCurr, uv).rgb;
-  // Exact native source frames at boundaries (smooth 3% fade avoids hard pop)
   if (alpha <= 0.01) return raw0;
   if (alpha >= 0.99) return raw1;
 
   vec3 rifeCol = sampleRifeCrisp(uv);
 
-  // Keep true static CarPlay/Android Auto HUD chrome 100% native-resolution razor sharp,
-  // while NEVER overwriting a moving RIFE object crossing featureless background!
   vec4 maskInfo = texture(uStaticMask, uv);
   float hudLock = maskInfo.r * uStaticLockStrength;
   float localContrast = maskInfo.b;
@@ -674,7 +904,6 @@ vec3 synthRife(vec2 uv, float alpha) {
   float hudBlend = smoothstep(0.45, 0.80, hudLock) * flatMovingGuard;
 
   vec3 outCol = mix(rifeCol, mix(raw0, raw1, alpha), hudBlend);
-  // Smooth micro-feather into exact raw0/raw1 near 0.0 and 1.0
   float edgeIn = smoothstep(0.01, 0.06, alpha);
   float edgeOut = smoothstep(0.99, 0.94, alpha);
   outCol = mix(raw0, outCol, edgeIn);

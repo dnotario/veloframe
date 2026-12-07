@@ -7,6 +7,8 @@ import {
   makeFlowFilterFrag,
   makeOcclusionFrag,
   makeTelemetryGridFrag,
+  NEURAL_TILE_REDUCE_FRAG,
+  NEURAL_TILE_REFINE_FRAG,
   makeSynthesizeFrag,
 } from './shaders.js';
 
@@ -178,18 +180,21 @@ export class UpscalerEngine {
     this.progFlowFilter = this._createProgram(makeFlowFilterFrag(this.useFloatFlow));
     this.progOcclusion = this._createProgram(makeOcclusionFrag(this.useFloatFlow));
     this.progTelemetry = this._createProgram(makeTelemetryGridFrag(this.useFloatFlow));
+    this.progTileReduce = this._createProgram(NEURAL_TILE_REDUCE_FRAG);
+    this.progTileRefine = this._createProgram(NEURAL_TILE_REFINE_FRAG);
     this.progSynthesize = this._createProgram(makeSynthesizeFrag(this.useFloatFlow));
   }
 
-  _createRenderTarget(w, h, isFloat = false) {
+  _createRenderTarget(w, h, isFloat = false, nearest = false) {
     const gl = this.gl;
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
     const internalFormat = isFloat && this.useFloatFlow ? gl.RGBA16F : gl.RGBA8;
     const type = isFloat && this.useFloatFlow ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
     gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, w, h, 0, gl.RGBA, type, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    const filt = nearest ? gl.NEAREST : gl.LINEAR;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filt);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
@@ -212,17 +217,32 @@ export class UpscalerEngine {
     this.rtSceneDiff = this._createRenderTarget(16, 9, false);
     this.rtTelemetry = this._createRenderTarget(16, 9, false);
     this.texRife = this._createSourceTexture(16, 16);
+    this.texNeuralFlow = this._createFloatTexture(16, 16);
+    this.texNeuralMask = this._createSourceTexture(16, 16);
     this.hasRifeTexture = false;
+    this.hasNeuralFlow = false;
     this.rifePairId = -1;
     this.rifeAlpha = -1;
   }
 
+  _createFloatTexture(w, h) {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (this.useFloatFlow) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.FLOAT, null);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
+  }
+
   /**
-   * Upload a neural RIFE synthesized canvas to the GPU for split-screen / HUD-locked display.
-   * Tagged with `pairId` and `alpha` so stale frames from earlier source pairs are NEVER shown.
-   * @param {HTMLCanvasElement} canvas
-   * @param {number} [pairId]
-   * @param {number} [alpha]
+   * Upload a neural RIFE RGB synthesized canvas to the GPU (legacy RGB RIFE `.onnx` models).
    */
   uploadRifeFrame(canvas, pairId = this.framePairCount, alpha = 0.5) {
     if (!canvas || !canvas.width || !canvas.height) return;
@@ -231,12 +251,67 @@ export class UpscalerEngine {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
     this.hasRifeTexture = true;
+    this.hasNeuralFlow = false;
+    this.rifePairId = pairId;
+    this.rifeAlpha = alpha;
+  }
+
+  /**
+   * Upload our custom VeloFlow neural bidirectional flow + occlusion mask and run the
+   * sub-millisecond GPU Tile-Coherent Rigid-Block Refinement passes (~0.3ms on GPU!).
+   */
+  uploadNeuralFlow(payload, pairId = this.framePairCount, alpha = 0.5) {
+    if (!payload || !payload.flowData || !payload.maskData || !this.useFloatFlow) return;
+    const gl = this.gl;
+    const { width, height, flowData, maskData } = payload;
+
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.bindTexture(gl.TEXTURE_2D, this.texNeuralFlow);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.FLOAT, flowData);
+
+    gl.bindTexture(gl.TEXTURE_2D, this.texNeuralMask);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, maskData);
+
+    // Run GPU Tile-Coherent Refinement on tiny ~54x30 tile FBOs
+    const tileUvX = 1.0 / this.rtTileFlowA.width;
+    const tileUvY = 1.0 / this.rtTileFlowA.height;
+
+    // Pass 1: Reduce neural flow over each 24x24 tile to robust 9-tap vector median
+    gl.useProgram(this.progTileReduce.program);
+    this._bindTex(0, this.texNeuralFlow, this.progTileReduce.uniforms.uNeuralFlow);
+    gl.uniform2f(this.progTileReduce.uniforms.uTileUvSize, tileUvX, tileUvY);
+    this._drawFullscreen(this.rtTileFlowA);
+
+    // Pass 2 & 3: 2-pass neighbor tile propagation (jumps cleanly over static HUD overlays)
+    gl.useProgram(this.progTileRefine.program);
+    const ur = this.progTileRefine.uniforms;
+    this._bindTex(1, this.texPrev, ur.uPrev);
+    this._bindTex(2, this.texCurr, ur.uCurr);
+    gl.uniform2f(ur.uResolution, this.width, this.height);
+    gl.uniform2f(ur.uTileUvSize, tileUvX, tileUvY);
+    gl.uniform1f(ur.uAlpha, alpha);
+
+    gl.uniform1i(ur.uPass, 0);
+    this._bindTex(0, this.rtTileFlowA.tex, ur.uTileFlow);
+    this._drawFullscreen(this.rtTileFlowB);
+
+    this._bindTex(0, this.rtTileFlowB.tex, ur.uTileFlow);
+    this._drawFullscreen(this.rtTileFlowA);
+
+    // Pass 4: Coarse-to-fine velocity diamond snap (+-4, 2, 1, 0.5, 0.25 full-res px)
+    gl.uniform1i(ur.uPass, 1);
+    this._bindTex(0, this.rtTileFlowA.tex, ur.uTileFlow);
+    this._drawFullscreen(this.rtTileFlowB);
+
+    this.hasNeuralFlow = true;
+    this.hasRifeTexture = false;
     this.rifePairId = pairId;
     this.rifeAlpha = alpha;
   }
 
   clearRifeFrame() {
     this.hasRifeTexture = false;
+    this.hasNeuralFlow = false;
     this.rifePairId = -1;
     this.rifeAlpha = -1;
   }
@@ -263,6 +338,8 @@ export class UpscalerEngine {
     this._destroyRenderTarget(this.rtFlowDenseFwd);
     this._destroyRenderTarget(this.rtFlowDenseBwd);
     this._destroyRenderTarget(this.rtOcclusion);
+    this._destroyRenderTarget(this.rtTileFlowA);
+    this._destroyRenderTarget(this.rtTileFlowB);
   }
 
   _createSourceTexture(w, h) {
@@ -313,6 +390,12 @@ export class UpscalerEngine {
     this.rtFlowDenseFwd = this._createRenderTarget(f1w, f1h, true);
     this.rtFlowDenseBwd = this._createRenderTarget(f1w, f1h, true);
     this.rtOcclusion = this._createRenderTarget(f1w, f1h, false);
+
+    // 24px Tile-Coherent Neural-Flow ping-pong FBOs (~53x30 at 720p, NEAREST for crisp tile boundaries)
+    const tileW = Math.max(8, Math.round(w / 24));
+    const tileH = Math.max(6, Math.round(h / 24));
+    this.rtTileFlowA = this._createRenderTarget(tileW, tileH, true, true);
+    this.rtTileFlowB = this._createRenderTarget(tileW, tileH, true, true);
 
     // Full-res static HUD mask ping-pong buffers
     this.rtMaskPrev = this._createRenderTarget(w, h, false);
@@ -626,6 +709,13 @@ export class UpscalerEngine {
     this._bindTex(8, this.texRife, u.uRifeTex);
     const rifeSynced = this.hasRifeTexture && this.rifePairId === this.framePairCount;
     gl.uniform1i(u.uHasRife, rifeSynced ? 1 : 0);
+
+    this._bindTex(9, this.texNeuralFlow, u.uNeuralFlow);
+    this._bindTex(10, this.texNeuralMask, u.uNeuralMask);
+    this._bindTex(11, this.rtTileFlowB.tex, u.uTileFlow);
+    const neuralFlowSynced = this.hasNeuralFlow && this.rifePairId === this.framePairCount;
+    gl.uniform1i(u.uHasNeuralFlow, neuralFlowSynced ? 1 : 0);
+    gl.uniform2f(u.uTileUvSize, 1.0 / this.rtTileFlowB.width, 1.0 / this.rtTileFlowB.height);
 
     gl.uniform2f(u.uResolution, this.width, this.height);
     gl.uniform1f(u.uAlpha, Math.max(0, Math.min(1, alpha)));

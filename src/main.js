@@ -391,7 +391,7 @@ class VeloFrameApp {
       this.engine.params.rightMode = INTERP_MODES[this.dom.selectRightMode.value];
       if (this.engine.params.rightMode === INTERP_MODES.rife) {
         if (!this.rife.isReady && !this._rifeLoading) {
-          this._handleLoadRifeSource('./models/rife_v425lite.onnx', 'rife_v425lite.onnx');
+          this._handleLoadRifeSource('./models/veloframe_flow_v425_fp16w.onnx', 'veloframe_flow_v425_fp16w.onnx');
         } else if (this.rife.isReady) {
           this._scheduleRifeForCurrentPair(true);
         }
@@ -402,7 +402,7 @@ class VeloFrameApp {
       this.engine.params.leftMode = INTERP_MODES[this.dom.selectLeftMode.value];
       if (this.engine.params.leftMode === INTERP_MODES.rife) {
         if (!this.rife.isReady && !this._rifeLoading) {
-          this._handleLoadRifeSource('./models/rife_v425lite.onnx', 'rife_v425lite.onnx');
+          this._handleLoadRifeSource('./models/veloframe_flow_v425_fp16w.onnx', 'veloframe_flow_v425_fp16w.onnx');
         } else if (this.rife.isReady) {
           this._scheduleRifeForCurrentPair(true);
         }
@@ -412,7 +412,7 @@ class VeloFrameApp {
 
     // RIFE Neural ONNX WebGPU Loader
     this.dom.btnLoadBuiltinRife?.addEventListener('click', () => {
-      this._handleLoadRifeSource('./models/rife_v425lite.onnx', 'rife_v425lite.onnx');
+      this._handleLoadRifeSource('./models/veloframe_flow_v425_fp16w.onnx', 'veloframe_flow_v425_fp16w.onnx');
     });
     this.dom.btnLoadRife?.addEventListener('click', () => this.dom.rifeFileInput?.click());
     this.dom.rifeFileInput?.addEventListener('change', (e) => {
@@ -802,10 +802,10 @@ class VeloFrameApp {
       for (const p of missing) {
         if (jobSeq !== this._rifeJobSeq || targetPairId !== this.engine.framePairCount) return;
         const key = p.toFixed(2);
-        const canvas = await this.rife.interpolateLatest(p, `phase_${key}`);
-        if (!canvas) continue;
+        const payload = await this.rife.interpolateLatest(p, `phase_${key}`);
+        if (!payload) continue;
         if (jobSeq !== this._rifeJobSeq || targetPairId !== this.engine.framePairCount) return;
-        this.rifePhaseCache.frames.set(key, { alpha: p, canvas });
+        this.rifePhaseCache.frames.set(key, { alpha: p, payload });
         if (this.dom.valRifeMs) {
           this.dom.valRifeMs.textContent = `${this.rife.lastInferMs.toFixed(1)} ms`;
         }
@@ -836,12 +836,16 @@ class VeloFrameApp {
         best = entry;
       }
     }
-    if (!best) return;
+    if (!best || !best.payload) return;
     if (
       this.engine.rifePairId !== this.engine.framePairCount ||
       Math.abs(this.engine.rifeAlpha - best.alpha) > 0.005
     ) {
-      this.engine.uploadRifeFrame(best.canvas, this.engine.framePairCount, best.alpha);
+      if (best.payload.kind === 'flow') {
+        this.engine.uploadNeuralFlow(best.payload, this.engine.framePairCount, best.alpha);
+      } else if (best.payload.canvas) {
+        this.engine.uploadRifeFrame(best.payload.canvas, this.engine.framePairCount, best.alpha);
+      }
     }
   }
 

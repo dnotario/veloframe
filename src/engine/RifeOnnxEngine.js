@@ -199,6 +199,9 @@ export class RifeOnnxEngine {
 
   _inspectSchema() {
     const names = this.session.inputNames || [];
+    const outNames = this.session.outputNames || [];
+    this.isNeuralFlowModel = outNames.includes('flow') && outNames.includes('mask');
+
     const metaRaw = this.session.inputMetadata;
     const getMeta = (idx) => {
       if (!metaRaw) return {};
@@ -220,7 +223,8 @@ export class RifeOnnxEngine {
     } else if (names.length === 2) {
       this.inputSchema = 'pair';
     } else {
-      this.inputSchema = this.needsBackwarpGrid ? 'pair_t_grid' : 'pair_t';
+      const base = this.needsBackwarpGrid ? 'pair_t_grid' : 'pair_t';
+      this.inputSchema = this.isNeuralFlowModel ? `${base}_flow` : base;
       const tMeta = getMeta(2);
       const tDims = tMeta.dimensions || tMeta.shape || [];
       this.timestepRank = tDims.length || 1;
@@ -288,9 +292,24 @@ export class RifeOnnxEngine {
     return entry;
   }
 
+  _getFlowBuffersForSlot(slotKey, w, h) {
+    if (!this._flowPool) this._flowPool = new Map();
+    let entry = this._flowPool.get(slotKey);
+    const needed = w * h * 4;
+    if (!entry || entry.flowData.length !== needed) {
+      entry = {
+        flowData: new Float32Array(needed),
+        maskData: new Uint8Array(needed),
+      };
+      this._flowPool.set(slotKey, entry);
+    }
+    return entry;
+  }
+
   /**
-   * Run RIFE neural interpolation on an explicit `(prevSource, currSource)` frame pair at `alpha`.
-   * Disposes all WebGPU/WASM input & output tensors to guarantee zero VRAM leaks.
+   * Run RIFE / VeloFlow neural inference on `(prevSource, currSource)` at `alpha`.
+   * Returns `{ kind: 'flow', width, height, flowData, maskData, alpha }` for our custom Neural-Flow model,
+   * or `{ kind: 'rgb', canvas, alpha }` for standard RGB RIFE `.onnx` files.
    */
   async interpolatePair(prevSource, currSource, alpha = 0.5, slotKey = 'default') {
     if (!this.session || !prevSource || !currSource || this.busy) return null;
@@ -346,7 +365,7 @@ export class RifeOnnxEngine {
         fillPlane(d1, b1, 0);
         feeds[names[0]] = this._makeTensor(b0, [1, 3, padH, padW]);
         feeds[names[1]] = this._makeTensor(b1, [1, 3, padH, padW]);
-        if ((this.inputSchema === 'pair_t' || this.inputSchema === 'pair_t_grid') && names[2]) {
+        if (this.inputSchema.startsWith('pair_t') && names[2]) {
           if (this.timestepShapeMode === 'scalar4') {
             feeds[names[2]] = this._makeTensor(new Float32Array([alpha]), [1, 1, 1, 1]);
           } else if (this.timestepShapeMode === 'spatial4') {
@@ -368,6 +387,51 @@ export class RifeOnnxEngine {
       }
 
       results = await this.session.run(feeds);
+
+      // Fast Native-Resolution Neural-Flow Path (VeloFlow custom ONNX model!)
+      if (this.isNeuralFlowModel) {
+        const flowT = results.flow;
+        const maskT = results.mask;
+        const fRaw = typeof flowT.getData === 'function' ? await flowT.getData() : flowT.data;
+        const mRaw = typeof maskT.getData === 'function' ? await maskT.getData() : maskT.data;
+        const fDims = flowT.dims || [1, 4, padH, padW];
+        const outH = fDims[fDims.length - 2] || padH;
+        const outW = fDims[fDims.length - 1] || padW;
+        const outPlane = outH * outW;
+        const cropW = Math.min(w, outW);
+        const cropH = Math.min(h, outH);
+
+        const { flowData, maskData } = this._getFlowBuffersForSlot(slotKey, cropW, cropH);
+        const sx = srcW / cropW;
+        const sy = srcH / cropH;
+
+        // Flip Y while packing because WebGL2 ignores UNPACK_FLIP_Y_WEBGL on TypedArrays,
+        // and negate dy so flow is directly in WebGL2 UV-up pixel coordinates (+X right, +Y up)!
+        for (let y = 0; y < cropH; y++) {
+          const rSrc = y * outW;
+          const rDst = (cropH - 1 - y) * cropW;
+          for (let x = 0; x < cropW; x++) {
+            const i = rSrc + x;
+            const j = (rDst + x) * 4;
+            flowData[j]     =  fRaw[i] * sx;
+            flowData[j + 1] = -fRaw[outPlane + i] * sy;
+            flowData[j + 2] =  fRaw[2 * outPlane + i] * sx;
+            flowData[j + 3] = -fRaw[3 * outPlane + i] * sy;
+
+            const mv = mRaw[i];
+            const mu8 = mv <= 0 ? 0 : mv >= 1 ? 255 : (mv * 255 + 0.5) | 0;
+            maskData[j] = mu8;
+            maskData[j + 1] = mu8;
+            maskData[j + 2] = mu8;
+            maskData[j + 3] = 255;
+          }
+        }
+        this.hasOutputFrame = true;
+        this.lastInferMs = performance.now() - t0;
+        return { kind: 'flow', width: cropW, height: cropH, flowData, maskData, alpha };
+      }
+
+      // Standard RGB RIFE fallback path (supports any user-picked RGB RIFE .onnx model!)
       const outTensor = results[this.session.outputNames[0]];
       const outData = typeof outTensor.getData === 'function' ? await outTensor.getData() : outTensor.data;
       const outIsFp16 = String(outTensor.type || '').includes('float16');
@@ -401,7 +465,7 @@ export class RifeOnnxEngine {
       this._outCanvas = canvas;
       this.hasOutputFrame = true;
       this.lastInferMs = performance.now() - t0;
-      return canvas;
+      return { kind: 'rgb', canvas, alpha };
     } finally {
       for (const k of Object.keys(feeds)) {
         try { feeds[k]?.dispose?.(); } catch {}
@@ -416,8 +480,7 @@ export class RifeOnnxEngine {
   }
 
   /**
-   * Run RIFE neural interpolation on the latest captured source frame pair.
-   * Returns `this._outCanvas` when complete, or `null` if busy/unready.
+   * Run neural inference on the latest captured source frame pair.
    */
   async interpolateLatest(alpha = 0.5, slotKey = 'default') {
     if (!this._hasPrevSnap) return null;
