@@ -301,11 +301,11 @@
                 Or Pick Custom .onnx File
               </button>
               <button id="btn-bench-rife" class="btn-secondary full-width" type="button">
-                Auto-Tune Pixel WebGPU (NHWC/NCHW + GraphCap)
+                Auto-Tune Pixel WebGPU (NHWC vs NCHW)
               </button>
               <input id="rife-file-input" type="file" hidden />
               <div id="rife-status" class="rife-status muted">
-                v2 FP16 + WebGPU WGSL Packer + Graph Capture (173 ops, 3 pyramid warps) → Edge-JBU 720p/1080p.
+                v2 FP16 static graph (173 ops, 3 pyramid warps, half-res output) → Edge-JBU 720p/1080p GPU warp.
               </div>
               <div class="control-row">
                 <div class="control-label-row">

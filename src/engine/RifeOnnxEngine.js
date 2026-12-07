@@ -94,29 +94,6 @@ export class RifeOnnxEngine {
     this._rgbaCurr = null;
     this._hasPrepackedPair = false;
     this._lastPackMs = 0;
-
-    // WebGPU zero-readback WGSL packer & persistent Graph-Capture IO buffers
-    this._gpuDevice = null;
-    this._gpuPackerReady = false;
-    this._gpuGraphCapture = false;
-    this._gpuPackPipeline = null;
-    this._gpuSampler = null;
-    this._gpuUniformBuf = null;
-    this._gpuSrcTex = null;
-    this._gpuSrcW = 0;
-    this._gpuSrcH = 0;
-    this._gpuBindGroup = null;
-    this._gpuImgsBuf = null;
-    this._gpuOutBuf = null;
-    this._gpuReadBuf = null;
-    this._gpuInTensor = null;
-    this._gpuOutTensor = null;
-    this._gpuHalfBytes = 0;
-    this._gpuPlaneU32 = 0;
-    this._gpuOutW = 0;
-    this._gpuOutH = 0;
-    this._gpuOutBytes = 0;
-    this._hasGpuPrev = false;
     this._lastModelBytes = null;
   }
 
@@ -135,156 +112,8 @@ export class RifeOnnxEngine {
   resetSnapshots() {
     this._hasPrevSnap = false;
     this._hasPrepackedPair = false;
-    this._hasGpuPrev = false;
     this.hasOutputFrame = false;
     this.lastSceneDiff = null;
-  }
-
-  _destroyGpuResources() {
-    try { this._gpuInTensor?.dispose?.(); } catch {}
-    try { this._gpuOutTensor?.dispose?.(); } catch {}
-    try { this._gpuImgsBuf?.destroy?.(); } catch {}
-    try { this._gpuOutBuf?.destroy?.(); } catch {}
-    try { this._gpuReadBuf?.destroy?.(); } catch {}
-    try { this._gpuUniformBuf?.destroy?.(); } catch {}
-    try { this._gpuSrcTex?.destroy?.(); } catch {}
-    this._gpuInTensor = null;
-    this._gpuOutTensor = null;
-    this._gpuImgsBuf = null;
-    this._gpuOutBuf = null;
-    this._gpuReadBuf = null;
-    this._gpuUniformBuf = null;
-    this._gpuSrcTex = null;
-    this._gpuBindGroup = null;
-    this._gpuSrcW = 0;
-    this._gpuSrcH = 0;
-    this._gpuPackerReady = false;
-    this._hasGpuPrev = false;
-  }
-
-  _initGpuPacker(device, w, h) {
-    this._destroyGpuResources();
-    if (!device || !w || !h || (w * h) % 2 !== 0) return false;
-    try {
-      const planeU32 = (w * h) >>> 1;
-      const halfBytes = 3 * planeU32 * 4;
-      const totalBytes = 2 * halfBytes;
-      const outW = w >>> 1;
-      const outH = h >>> 1;
-      const outBytes = 5 * outW * outH * 2;
-
-      if (!this._gpuPackPipeline || this._gpuDevice !== device) {
-        const wgsl = `
-          struct Params { w: u32, h: u32, planeU32: u32, baseU32: u32 };
-          @group(0) @binding(0) var srcTex: texture_2d<f32>;
-          @group(0) @binding(1) var srcSamp: sampler;
-          @group(0) @binding(2) var<storage, read_write> outBuf: array<u32>;
-          @group(0) @binding(3) var<uniform> params: Params;
-          @compute @workgroup_size(64)
-          fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-            let tid = gid.x;
-            if (tid >= params.planeU32) { return; }
-            let pix0 = tid * 2u;
-            let y = pix0 / params.w;
-            let x0 = pix0 - y * params.w;
-            let invW = 1.0 / f32(params.w);
-            let invH = 1.0 / f32(params.h);
-            let v = (f32(y) + 0.5) * invH;
-            let u0 = (f32(x0) + 0.5) * invW;
-            let u1 = (f32(x0 + 1u) + 0.5) * invW;
-            let c0 = textureSampleLevel(srcTex, srcSamp, vec2<f32>(u0, v), 0.0);
-            let c1 = textureSampleLevel(srcTex, srcSamp, vec2<f32>(u1, v), 0.0);
-            let base = params.baseU32;
-            let p = params.planeU32;
-            outBuf[base + tid] = pack2x16float(vec2<f32>(c0.r, c1.r));
-            outBuf[base + p + tid] = pack2x16float(vec2<f32>(c0.g, c1.g));
-            outBuf[base + 2u * p + tid] = pack2x16float(vec2<f32>(c0.b, c1.b));
-          }
-        `;
-        const mod = device.createShaderModule({ code: wgsl });
-        this._gpuPackPipeline = device.createComputePipeline({
-          layout: 'auto',
-          compute: { module: mod, entryPoint: 'main' },
-        });
-        this._gpuSampler = device.createSampler({
-          magFilter: 'linear',
-          minFilter: 'linear',
-          addressModeU: 'clamp-to-edge',
-          addressModeV: 'clamp-to-edge',
-        });
-        this._gpuDevice = device;
-      }
-
-      /* eslint-disable no-bitwise */
-      this._gpuImgsBuf = device.createBuffer({
-        size: totalBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-      });
-      this._gpuOutBuf = device.createBuffer({
-        size: outBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-      });
-      this._gpuReadBuf = device.createBuffer({
-        size: outBytes,
-        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-      });
-      this._gpuUniformBuf = device.createBuffer({
-        size: 16,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      });
-      /* eslint-enable no-bitwise */
-
-      device.queue.writeBuffer(
-        this._gpuUniformBuf,
-        0,
-        new Uint32Array([w, h, planeU32, 3 * planeU32]),
-      );
-
-      this._gpuInTensor = this.ort.Tensor.fromGpuBuffer(this._gpuImgsBuf, {
-        dataType: 'float16',
-        dims: [2, 3, h, w],
-      });
-      this._gpuOutTensor = this.ort.Tensor.fromGpuBuffer(this._gpuOutBuf, {
-        dataType: 'float16',
-        dims: [1, 5, outH, outW],
-      });
-
-      this._gpuHalfBytes = halfBytes;
-      this._gpuPlaneU32 = planeU32;
-      this._gpuOutW = outW;
-      this._gpuOutH = outH;
-      this._gpuOutBytes = outBytes;
-      this._gpuPackerReady = true;
-      this._hasGpuPrev = false;
-      return true;
-    } catch {
-      this._destroyGpuResources();
-      return false;
-    }
-  }
-
-  _ensureGpuSrcTexture(sw, sh) {
-    if (this._gpuSrcTex && this._gpuSrcW === sw && this._gpuSrcH === sh) return;
-    try { this._gpuSrcTex?.destroy?.(); } catch {}
-    const dev = this._gpuDevice;
-    /* eslint-disable no-bitwise */
-    this._gpuSrcTex = dev.createTexture({
-      size: [sw, sh, 1],
-      format: 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
-    });
-    /* eslint-enable no-bitwise */
-    this._gpuSrcW = sw;
-    this._gpuSrcH = sh;
-    this._gpuBindGroup = dev.createBindGroup({
-      layout: this._gpuPackPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: this._gpuSrcTex.createView() },
-        { binding: 1, resource: this._gpuSampler },
-        { binding: 2, resource: { buffer: this._gpuImgsBuf } },
-        { binding: 3, resource: { buffer: this._gpuUniformBuf } },
-      ],
-    });
   }
 
   _ensurePrepackBuffers(w, h) {
@@ -303,8 +132,8 @@ export class RifeOnnxEngine {
 
   /**
    * Capture a new source frame into the 2-frame RIFE snapshot buffer.
-   * On WebGPU + VeloFlow v2: zero-readback GPU-to-GPU copy + WGSL FP16 packer (<1ms!).
-   * On WASM fallback: single-readback LUT FP16 pre-pack + 0.04ms CPU scene-cut diff.
+   * For VeloFlow v2 batched FP16 models, downscales ONCE directly into W×H and pre-packs FP16
+   * while computing a 0-GPU-stall 16×9 scene-cut MAD on CPU!
    */
   pushSourceSnapshot(source) {
     const sw = source.videoWidth || source.width;
@@ -312,41 +141,6 @@ export class RifeOnnxEngine {
     if (!sw || !sh) return;
     this._srcW = sw;
     this._srcH = sh;
-
-    // Ultra-fast Zero-CPU-Readback WebGPU WGSL Packer (<1ms on Pixel!)
-    if (this._gpuPackerReady && this._gpuDevice) {
-      const tp0 = performance.now();
-      try {
-        const dev = this._gpuDevice;
-        this._ensureGpuSrcTexture(sw, sh);
-        dev.queue.copyExternalImageToTexture(
-          { source },
-          { texture: this._gpuSrcTex },
-          [sw, sh],
-        );
-        const enc = dev.createCommandEncoder();
-        if (this._hasGpuPrev) {
-          enc.copyBufferToBuffer(this._gpuImgsBuf, this._gpuHalfBytes, this._gpuImgsBuf, 0, this._gpuHalfBytes);
-        }
-        const pass = enc.beginComputePass();
-        pass.setPipeline(this._gpuPackPipeline);
-        pass.setBindGroup(0, this._gpuBindGroup);
-        pass.dispatchWorkgroups(Math.ceil(this._gpuPlaneU32 / 64));
-        pass.end();
-        if (!this._hasGpuPrev) {
-          enc.copyBufferToBuffer(this._gpuImgsBuf, this._gpuHalfBytes, this._gpuImgsBuf, 0, this._gpuHalfBytes);
-          this._hasGpuPrev = true;
-        }
-        dev.queue.submit([enc.finish()]);
-        this._hasPrevSnap = true;
-        this.lastSceneDiff = null;
-        this._lastPackMs = performance.now() - tp0;
-        return;
-      } catch {
-        // Fall back seamlessly to CPU packer if copyExternalImageToTexture rejects a source type
-        this._destroyGpuResources();
-      }
-    }
 
     if (this.isBatchedPair && this.isFp16 && this.fixedW && this.fixedH) {
       const tp0 = performance.now();
@@ -475,66 +269,17 @@ export class RifeOnnxEngine {
     return this.ort;
   }
 
-  async _createSessionCandidate(ort, bytes, cand) {
-    const sessOpts = {
-      executionProviders: cand.opts,
-      graphOptimizationLevel: 'all',
-    };
-    if (cand.graphCapture) {
-      sessOpts.enableGraphCapture = true;
-      sessOpts.preferredOutputLocation = 'gpu-buffer';
-    } else if (cand.gpuOut) {
-      sessOpts.preferredOutputLocation = 'gpu-buffer';
-    }
-    const sess = await ort.InferenceSession.create(bytes, sessOpts);
-    return sess;
-  }
-
   async _activateSession(ort, bytes, cand) {
     if (this.session) {
       try { await this.session.release(); } catch {}
       this.session = null;
     }
-    this._destroyGpuResources();
-
-    const sess = await this._createSessionCandidate(ort, bytes, cand);
-    this.session = sess;
+    this.session = await ort.InferenceSession.create(bytes, {
+      executionProviders: cand.opts,
+      graphOptimizationLevel: 'all',
+    });
     this.provider = cand.label;
-    this._gpuGraphCapture = Boolean(cand.graphCapture);
     this._inspectSchema();
-
-    // Initialize zero-readback WebGPU WGSL packer + persistent GPU IO tensors for v2 models
-    const dev = ort?.env?.webgpu?.device;
-    const canGpuIo =
-      cand.label.startsWith('WEBGPU') &&
-      dev &&
-      this.isBatchedPair &&
-      this.isPackedFlowMask &&
-      this.isFp16 &&
-      this.fixedW &&
-      this.fixedH;
-
-    if (canGpuIo) {
-      const ok = this._initGpuPacker(dev, this.fixedW, this.fixedH);
-      if (ok && cand.graphCapture) {
-        // Validate graph capture with 1 fast GPU warmup run so unsupported drivers fall back cleanly!
-        try {
-          const inName = this.session.inputNames[0];
-          const outName = this.session.outputNames[0];
-          await this.session.run({ [inName]: this._gpuInTensor }, { [outName]: this._gpuOutTensor });
-        } catch (capErr) {
-          this._destroyGpuResources();
-          try { await this.session.release(); } catch {}
-          this.session = null;
-          throw capErr;
-        }
-      }
-    } else if (cand.graphCapture) {
-      // Non-v2 custom models can't use our v2 persistent GPU IO buffers
-      try { await this.session.release(); } catch {}
-      this.session = null;
-      throw new Error('GraphCapture requires VeloFlow v2 fixed GPU buffers');
-    }
   }
 
   /**
@@ -566,8 +311,8 @@ export class RifeOnnxEngine {
       ? [preferredCand]
       : navigator.gpu
         ? [
-            { label: 'WEBGPU·NHWC·CAP', opts: [{ name: 'webgpu', preferredLayout: 'NHWC' }], graphCapture: true },
-            { label: 'WEBGPU·NHWC', opts: [{ name: 'webgpu', preferredLayout: 'NHWC' }], gpuOut: true },
+            { label: 'WEBGPU·NHWC', opts: [{ name: 'webgpu', preferredLayout: 'NHWC' }] },
+            { label: 'WEBGPU·NCHW', opts: [{ name: 'webgpu', preferredLayout: 'NCHW' }] },
             { label: 'WEBGPU', opts: ['webgpu'] },
             { label: 'WASM', opts: ['wasm'] },
           ]
@@ -600,8 +345,7 @@ export class RifeOnnxEngine {
   }
 
   /**
-   * Benchmark all 4 WebGPU execution modes on the user's actual device (NHWC/NCHW × GraphCapture/Standard)
-   * and automatically lock onto the fastest one!
+   * Safe benchmark comparing NHWC vs NCHW WebGPU layouts on the user's device and auto-locking the fastest!
    */
   async benchmarkWebGpuModes() {
     if (!this._lastModelBytes || !navigator.gpu) {
@@ -614,10 +358,8 @@ export class RifeOnnxEngine {
     const ort = await this._loadOrtRuntime();
     const bytes = this._lastModelBytes;
     const modes = [
-      { label: 'WEBGPU·NHWC·CAP', short: 'NHWC+Cap', opts: [{ name: 'webgpu', preferredLayout: 'NHWC' }], graphCapture: true },
-      { label: 'WEBGPU·NCHW·CAP', short: 'NCHW+Cap', opts: [{ name: 'webgpu', preferredLayout: 'NCHW' }], graphCapture: true },
-      { label: 'WEBGPU·NHWC', short: 'NHWC', opts: [{ name: 'webgpu', preferredLayout: 'NHWC' }], gpuOut: true },
-      { label: 'WEBGPU·NCHW', short: 'NCHW', opts: [{ name: 'webgpu', preferredLayout: 'NCHW' }], gpuOut: true },
+      { label: 'WEBGPU·NHWC', short: 'NHWC', opts: [{ name: 'webgpu', preferredLayout: 'NHWC' }] },
+      { label: 'WEBGPU·NCHW', short: 'NCHW', opts: [{ name: 'webgpu', preferredLayout: 'NCHW' }] },
     ];
     const results = [];
     let bestMode = null;
@@ -628,21 +370,19 @@ export class RifeOnnxEngine {
         try {
           await this._activateSession(ort, bytes, m);
           const inName = this.session.inputNames[0];
-          const outName = this.session.outputNames[0];
-          const dev = this._gpuDevice;
-          if (!this._gpuPackerReady || !dev) {
-            results.push({ short: m.short, ms: null, err: 'no-gpu-io' });
-            continue;
-          }
-          // 1 warmup + 3 timed runs including full GPU completion (mapAsync readback!)
+          const w = this.fixedW || 448;
+          const h = this.fixedH || 256;
+          const dummy = new Uint16Array(2 * 3 * h * w);
+          dummy.fill(FP16_ONE_HALF);
           const runOnce = async () => {
-            await this.session.run({ [inName]: this._gpuInTensor }, { [outName]: this._gpuOutTensor });
-            if (this._gpuReadBuf.mapState === 'mapped') this._gpuReadBuf.unmap();
-            const enc = dev.createCommandEncoder();
-            enc.copyBufferToBuffer(this._gpuOutBuf, 0, this._gpuReadBuf, 0, this._gpuOutBytes);
-            dev.queue.submit([enc.finish()]);
-            await this._gpuReadBuf.mapAsync(GPUMapMode.READ);
-            this._gpuReadBuf.unmap();
+            const t = new ort.Tensor('float16', dummy, [2, 3, h, w]);
+            const out = await this.session.run({ [inName]: t });
+            const firstOut = out[this.session.outputNames[0]];
+            if (typeof firstOut?.getData === 'function') await firstOut.getData();
+            try { t.dispose?.(); } catch {}
+            for (const k of Object.keys(out)) {
+              try { out[k]?.dispose?.(); } catch {}
+            }
           };
           await runOnce();
           const times = [];
@@ -1122,78 +862,11 @@ export class RifeOnnxEngine {
     }
   }
 
-  async _interpolateGpuLatest(alpha = 0.5, slotKey = 'default') {
-    if (!this.session || this.busy || !this._gpuPackerReady || !this._hasGpuPrev || !this._gpuDevice) {
-      return null;
-    }
-    this.busy = true;
-    const dev = this._gpuDevice;
-    const packMs = this._lastPackMs;
-    try {
-      const inName = this.session.inputNames[0];
-      const outName = this.session.outputNames[0];
-      const tGpu0 = performance.now();
-      await this.session.run({ [inName]: this._gpuInTensor }, { [outName]: this._gpuOutTensor });
-      const gpuMs = performance.now() - tGpu0;
-
-      const tRead0 = performance.now();
-      if (this._gpuReadBuf.mapState === 'mapped') this._gpuReadBuf.unmap();
-      const enc = dev.createCommandEncoder();
-      enc.copyBufferToBuffer(this._gpuOutBuf, 0, this._gpuReadBuf, 0, this._gpuOutBytes);
-      dev.queue.submit([enc.finish()]);
-      await this._gpuReadBuf.mapAsync(GPUMapMode.READ);
-
-      const outW = this._gpuOutW;
-      const outH = this._gpuOutH;
-      const outPlane = outW * outH;
-      const { flowData, maskData } = this._getFlowBuffersForSlot(slotKey, outW, outH);
-      const sx = this._srcW / outW;
-      const sy = this._srcH / outH;
-      const p2 = 2 * outPlane;
-      const p3 = 3 * outPlane;
-      const p4 = 4 * outPlane;
-      const lut = getFp16ToF32Lut();
-
-      try {
-        const raw = new Uint16Array(this._gpuReadBuf.getMappedRange());
-        for (let y = 0; y < outH; y++) {
-          const rSrc = y * outW;
-          const rDst = (outH - 1 - y) * outW;
-          for (let x = 0; x < outW; x++) {
-            const i = rSrc + x;
-            const idx = rDst + x;
-            const j = idx * 4;
-            flowData[j]     =  lut[raw[i]] * sx;
-            flowData[j + 1] = -lut[raw[outPlane + i]] * sy;
-            flowData[j + 2] =  lut[raw[p2 + i]] * sx;
-            flowData[j + 3] = -lut[raw[p3 + i]] * sy;
-            const mv = lut[raw[p4 + i]];
-            maskData[idx] = mv <= 0 ? 0 : mv >= 1 ? 255 : (mv * 255 + 0.5) | 0;
-          }
-        }
-      } finally {
-        if (this._gpuReadBuf.mapState === 'mapped') this._gpuReadBuf.unmap();
-      }
-
-      const readMs = performance.now() - tRead0;
-      const totalMs = packMs + gpuMs + readMs;
-      this.hasOutputFrame = true;
-      this.lastInferMs = totalMs;
-      this.lastTiming = { packMs, gpuMs, readMs, totalMs };
-      return { kind: 'flow', width: outW, height: outH, flowData, maskData, alpha };
-    } finally {
-      this.busy = false;
-    }
-  }
-
   /**
    * Run neural inference on the latest captured source frame pair.
    */
   async interpolateLatest(alpha = 0.5, slotKey = 'default') {
     if (!this._hasPrevSnap) return null;
-    if (this._gpuPackerReady && this._hasGpuPrev) {
-      return this._interpolateGpuLatest(alpha, slotKey);
-    }
     if (this.isBatchedPair && this.isFp16 && this._hasPrepackedPair) {
       return this.interpolatePair(null, null, alpha, slotKey, true);
     }
