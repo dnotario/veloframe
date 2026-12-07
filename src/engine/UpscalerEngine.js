@@ -218,11 +218,26 @@ export class UpscalerEngine {
     this.rtTelemetry = this._createRenderTarget(16, 9, false);
     this.texRife = this._createSourceTexture(16, 16);
     this.texNeuralFlow = this._createFloatTexture(16, 16);
-    this.texNeuralMask = this._createSourceTexture(16, 16);
+    this.texNeuralMask = this._createR8Texture(16, 16);
+    this._nfTexW = 16;
+    this._nfTexH = 16;
     this.hasRifeTexture = false;
     this.hasNeuralFlow = false;
     this.rifePairId = -1;
     this.rifeAlpha = -1;
+  }
+
+  _createR8Texture(w, h) {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return tex;
   }
 
   _createFloatTexture(w, h) {
@@ -266,11 +281,25 @@ export class UpscalerEngine {
     const { width, height, flowData, maskData } = payload;
 
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    const sameSize = this._nfTexW === width && this._nfTexH === height;
+
     gl.bindTexture(gl.TEXTURE_2D, this.texNeuralFlow);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.FLOAT, flowData);
+    if (sameSize) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.FLOAT, flowData);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.FLOAT, flowData);
+    }
 
     gl.bindTexture(gl.TEXTURE_2D, this.texNeuralMask);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, maskData);
+    if (sameSize) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RED, gl.UNSIGNED_BYTE, maskData);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, width, height, 0, gl.RED, gl.UNSIGNED_BYTE, maskData);
+      this._nfTexW = width;
+      this._nfTexH = height;
+    }
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
 
     // Run GPU Tile-Coherent Refinement on tiny ~54x30 tile FBOs
     const tileUvX = 1.0 / this.rtTileFlowA.width;
@@ -539,19 +568,30 @@ export class UpscalerEngine {
     this.pyrPrev = this.pyrCurr;
     this.pyrCurr = tmpPyr;
 
+    const skipFlow = Boolean(opts.skipFlow);
+    const hasCpuSceneDiff = Boolean(opts.sceneDiff);
+    const needPyramid = !skipFlow || !hasCpuSceneDiff;
+
     // Upload latest frame into texCurr (flip Y so UV (0,0) = bottom-left consistently)
     gl.bindTexture(gl.TEXTURE_2D, this.texCurr);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
 
-    // Build pyramid for latest frame
-    this._buildPyramid(this.texCurr, this.pyrCurr);
+    if (needPyramid) {
+      if (this._pyrStale && this.hasPrevFrame) {
+        this._buildPyramid(this.texPrev, this.pyrPrev);
+        this._pyrStale = false;
+      }
+      this._buildPyramid(this.texCurr, this.pyrCurr);
+    } else {
+      this._pyrStale = true;
+    }
 
     if (!this.hasCurrFrame) {
       // Seed texPrev & pyrPrev on very first frame
       gl.bindTexture(gl.TEXTURE_2D, this.texPrev);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
-      this._buildPyramid(this.texPrev, this.pyrPrev);
+      if (needPyramid) this._buildPyramid(this.texPrev, this.pyrPrev);
       this.hasCurrFrame = true;
       this.hasPrevFrame = true;
       this.telemetry.gpuFlowMs = performance.now() - t0;
@@ -560,8 +600,17 @@ export class UpscalerEngine {
 
     this.framePairCount++;
 
-    // Pass 1: Coarse Scene-Cut Grid Diff (16x9)
-    {
+    // Pass 1: Coarse Scene-Cut Grid Diff (16x9) — zero GPU stall when VeloFlow supplies CPU diff!
+    if (skipFlow && hasCpuSceneDiff) {
+      const { mad, blockRatio } = opts.sceneDiff;
+      this.telemetry.sceneMAD = mad;
+      this.telemetry.changedBlockRatio = blockRatio;
+      const cutNow = mad > this.params.sceneCutThreshold || blockRatio > 0.62;
+      if (cutNow && !this.telemetry.isSceneCut) {
+        this.telemetry.sceneCutCount++;
+      }
+      this.telemetry.isSceneCut = cutNow;
+    } else {
       gl.useProgram(this.progSceneDiff.program);
       const u = this.progSceneDiff.uniforms;
       const coarsePrev = this.pyrPrev[this.pyrPrev.length - 1];
@@ -609,7 +658,6 @@ export class UpscalerEngine {
     }
 
     // Skip heavy flow search on hard UI scene cuts or when pure RIFE mode needs zero optical flow
-    const skipFlow = Boolean(opts.skipFlow);
     if (!this.telemetry.isSceneCut && !skipFlow) {
       // Pass 3: Coarse-to-Fine Bidirectional Hierarchical Block Matching
       this._runDirectionalFlow(this.pyrPrev, this.pyrCurr, this.flowFwdLevels, this.params.staticLockStrength);
@@ -654,8 +702,8 @@ export class UpscalerEngine {
       this.flowPairId = this.framePairCount;
     }
 
-    // Pass 6: Tiny 16x9 Telemetry Summary Readback (HUD %, Mean Motion, Occlusion %)
-    if (!this.telemetry.isSceneCut) {
+    // Pass 6: Tiny 16x9 Telemetry Summary Readback (throttled in VeloFlow mode to avoid mobile GPU stalls!)
+    if (!this.telemetry.isSceneCut && (!skipFlow || (this.framePairCount % 8 === 1))) {
       gl.useProgram(this.progTelemetry.program);
       const u = this.progTelemetry.uniforms;
       this._bindTex(0, this.rtFlowFwdFiltered.tex, u.uFlowFwd);

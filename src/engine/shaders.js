@@ -818,9 +818,40 @@ vec3 synthNeuralFlow(vec2 uv, float alpha) {
     return mix(raw0, raw1, alpha);
   }
 
+  float bestSad = patchSadRigid(uv, bestD0, bestD1);
+
+  // 1b. Edge-Guided 5-Tap Low-Res Flow Upsampling (JBU):
+  //     At half-res flow discontinuities (spread > 1.25px), snap cleanly onto native 720p/1080p pixel edges!
+  vec2 nfPx = 1.0 / max(vec2(1.0), vec2(textureSize(uNeuralFlow, 0)));
+  vec4 nfL = texture(uNeuralFlow, clamp(uv + vec2(-nfPx.x, 0.0), vec2(0.0), vec2(1.0)));
+  vec4 nfR = texture(uNeuralFlow, clamp(uv + vec2( nfPx.x, 0.0), vec2(0.0), vec2(1.0)));
+  vec4 nfD = texture(uNeuralFlow, clamp(uv + vec2(0.0, -nfPx.y), vec2(0.0), vec2(1.0)));
+  vec4 nfU = texture(uNeuralFlow, clamp(uv + vec2(0.0,  nfPx.y), vec2(0.0), vec2(1.0)));
+  vec2 vL = nfL.zw - nfL.xy;
+  vec2 vR = nfR.zw - nfR.xy;
+  vec2 vD = nfD.zw - nfD.xy;
+  vec2 vU = nfU.zw - nfU.xy;
+  vec2 vMin = min(rifeV, min(min(vL, vR), min(vD, vU)));
+  vec2 vMax = max(rifeV, max(max(vL, vR), max(vD, vU)));
+  if (length(vMax - vMin) > 1.25) {
+    vec2 jbuCands[4] = vec2[4](vL, vR, vD, vU);
+    for (int j = 0; j < 4; j++) {
+      vec2 jv = jbuCands[j];
+      vec2 jd0 = -alpha * jv;
+      vec2 jd1 = (1.0 - alpha) * jv;
+      float jsad = patchSadRigid(uv, jd0, jd1);
+      if (jsad + 0.015 < bestSad) {
+        bestSad = jsad;
+        bestD0 = jd0;
+        bestD1 = jd1;
+        rifeV = jv;
+        rifeMag = length(jv);
+      }
+    }
+  }
+
   // 2. Trust-region tile-coherent rigid-flow refinement (fixes RIFE's 0.5-3.5px UI text bias
   //    while NEVER letting an unrelated distant tile teleport pixels or tear 1px barcodes/letters!)
-  float bestSad = patchSadRigid(uv, bestD0, bestD1);
   vec2 tileOffs[5] = vec2[5](
     vec2(0.0, 0.0),
     vec2(-uTileUvSize.x, 0.0),

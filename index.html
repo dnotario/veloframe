@@ -291,28 +291,27 @@
             <!-- RIFE Neural ONNX WebGPU Loader (Pixel / Mobile Friendly) -->
             <div class="rife-box">
               <div class="rife-head">
-                <span class="rife-title">RIFE Neural (.onnx)</span>
+                <span class="rife-title">VeloFlow Neural (.onnx)</span>
                 <span id="rife-provider-badge" class="rife-badge mono">READY TO LOAD</span>
               </div>
               <button id="btn-load-builtin-rife" class="btn-primary full-width" type="button">
-                Load VeloFlow Turbo FP16 (11 MB)
+                Load VeloFlow Turbo v2 FP16 (10.7 MB)
               </button>
               <button id="btn-load-rife" class="btn-secondary full-width" type="button">
                 Or Pick Custom .onnx File
               </button>
               <input id="rife-file-input" type="file" hidden />
               <div id="rife-status" class="rife-status muted">
-                Pure FP16 static graph (277 ops, 448×256 NHWC WebGPU) → Native 720p/1080p GPU warp.
+                v2 FP16 static graph (173 ops, 3 pyramid warps, half-res output) → Edge-JBU 720p/1080p GPU warp.
               </div>
               <div class="control-row">
                 <div class="control-label-row">
-                  <label>RIFE Resolution (Pixel Speed)</label>
+                  <label>Pixel Speed · pack/gpu/read</label>
                   <span id="val-rife-ms" class="mono muted">—</span>
                 </div>
-                <div class="seg-group" role="group" aria-label="RIFE neural inference resolution">
-                  <button class="chip-btn" data-rife-height="360" type="button">360p Fast</button>
-                  <button class="chip-btn active" data-rife-height="480" type="button">480p</button>
-                  <button class="chip-btn" data-rife-height="720" type="button">720p</button>
+                <div class="seg-group" role="group" aria-label="VeloFlow neural inference resolution">
+                  <button class="chip-btn" data-rife-height="192" data-velo-preset="ultra" type="button">Ultra 320×192</button>
+                  <button class="chip-btn active" data-rife-height="256" data-velo-preset="balanced" type="button">Quality 448×256</button>
                 </div>
               </div>
             </div>

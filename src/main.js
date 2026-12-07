@@ -386,12 +386,21 @@ class VeloFrameApp {
       this._updateBadges();
     });
 
+    const getBuiltinVeloModel = () => {
+      const preset = this._builtinVeloPreset || 'balanced';
+      if (preset === 'ultra') {
+        return ['./models/veloflow_v2_b3_320x192_fp16.onnx', 'veloflow_v2_b3_320x192_fp16.onnx'];
+      }
+      return ['./models/veloflow_v2_b3_448x256_fp16.onnx', 'veloflow_v2_b3_448x256_fp16.onnx'];
+    };
+
     // Algorithm selectors & tuning sliders
     this.dom.selectRightMode.addEventListener('change', () => {
       this.engine.params.rightMode = INTERP_MODES[this.dom.selectRightMode.value];
       if (this.engine.params.rightMode === INTERP_MODES.rife) {
         if (!this.rife.isReady && !this._rifeLoading) {
-          this._handleLoadRifeSource('./models/veloflow_turbo_b3_448x256_fp16.onnx', 'veloflow_turbo_b3_448x256_fp16.onnx');
+          const [url, fname] = getBuiltinVeloModel();
+          this._handleLoadRifeSource(url, fname);
         } else if (this.rife.isReady) {
           this._scheduleRifeForCurrentPair(true);
         }
@@ -402,7 +411,8 @@ class VeloFrameApp {
       this.engine.params.leftMode = INTERP_MODES[this.dom.selectLeftMode.value];
       if (this.engine.params.leftMode === INTERP_MODES.rife) {
         if (!this.rife.isReady && !this._rifeLoading) {
-          this._handleLoadRifeSource('./models/veloflow_turbo_b3_448x256_fp16.onnx', 'veloflow_turbo_b3_448x256_fp16.onnx');
+          const [url, fname] = getBuiltinVeloModel();
+          this._handleLoadRifeSource(url, fname);
         } else if (this.rife.isReady) {
           this._scheduleRifeForCurrentPair(true);
         }
@@ -410,21 +420,36 @@ class VeloFrameApp {
       this._updateBadges();
     });
 
-    // RIFE Neural ONNX WebGPU Loader
+    // RIFE / VeloFlow Neural ONNX WebGPU Loader
     this.dom.btnLoadBuiltinRife?.addEventListener('click', () => {
-      this._handleLoadRifeSource('./models/veloflow_turbo_b3_448x256_fp16.onnx', 'veloflow_turbo_b3_448x256_fp16.onnx');
+      const [url, fname] = getBuiltinVeloModel();
+      this._handleLoadRifeSource(url, fname);
     });
     this.dom.btnLoadRife?.addEventListener('click', () => this.dom.rifeFileInput?.click());
     this.dom.rifeFileInput?.addEventListener('change', (e) => {
       const file = e.target.files?.[0];
-      if (file) this._handleLoadRifeSource(file, file.name);
+      if (file) {
+        this._isCustomRifeModel = true;
+        this._handleLoadRifeSource(file, file.name);
+      }
       e.target.value = '';
     });
     this.dom.rifeHeightBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         const h = parseInt(btn.dataset.rifeHeight, 10);
+        const preset = btn.dataset.veloPreset || '';
         this.rife.setMaxHeight(h);
         this.dom.rifeHeightBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        if (preset) {
+          this._builtinVeloPreset = preset;
+          if (this.rife.isReady && !this._isCustomRifeModel) {
+            const [url, fname] = getBuiltinVeloModel();
+            if (this.rife.modelName !== fname) {
+              this._handleLoadRifeSource(url, fname);
+              return;
+            }
+          }
+        }
         if (this.rife.isReady) this._scheduleRifeForCurrentPair(true);
       });
     });
@@ -688,6 +713,7 @@ class VeloFrameApp {
     if (status) status.textContent = `Initializing ${name} on ${navigator.gpu ? 'WebGPU' : 'WASM'}…`;
 
     try {
+      this._isCustomRifeModel = source instanceof File;
       const info = await this.rife.loadModel(source);
       if (badge) {
         badge.textContent = `${info.provider} · ${info.dtype}`;
@@ -709,7 +735,7 @@ class VeloFrameApp {
         this._scheduleRifeForCurrentPair(true);
       }
       this._updateBadges();
-      this._showNotice(`VeloFlow Turbo active on ${info.provider} (${info.dtype})`);
+      this._showNotice(`VeloFlow Turbo v2 active on ${info.provider} (${info.dtype})`);
     } catch (err) {
       if (badge) {
         badge.textContent = 'ERROR';
@@ -762,11 +788,16 @@ class VeloFrameApp {
 
   _pushSourceFrame(sourceEl) {
     const skipFlow = !this._needsOpticalFlow();
-    this.engine.pushSourceFrame(sourceEl, { skipFlow });
+    if (this.rife.isReady) {
+      this.rife.pushSourceSnapshot(sourceEl);
+    }
+    this.engine.pushSourceFrame(sourceEl, {
+      skipFlow,
+      sceneDiff: this.rife.isReady ? this.rife.lastSceneDiff : null,
+    });
     this.rifePhaseCache.pairId = this.engine.framePairCount;
     this.rifePhaseCache.frames.clear();
     if (this.rife.isReady) {
-      this.rife.pushSourceSnapshot(sourceEl);
       if (this._isRifeActive() && !this.engine.telemetry.isSceneCut && this.engine.framePairCount > 0) {
         this._scheduleRifeForCurrentPair(false);
       } else {
@@ -809,7 +840,8 @@ class VeloFrameApp {
         if (jobSeq !== this._rifeJobSeq || targetPairId !== this.engine.framePairCount) return;
         this.rifePhaseCache.frames.set(key, { alpha: p, payload });
         if (this.dom.valRifeMs) {
-          this.dom.valRifeMs.textContent = `${this.rife.lastInferMs.toFixed(1)} ms`;
+          const t = this.rife.lastTiming;
+          this.dom.valRifeMs.textContent = `${t.totalMs.toFixed(1)} ms (${Math.round(t.packMs)}/${Math.round(t.gpuMs)}/${Math.round(t.readMs)})`;
         }
         this._syncRifeTextureForAlpha(this.currentAlpha);
       }

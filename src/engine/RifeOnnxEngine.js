@@ -66,7 +66,11 @@ export class RifeOnnxEngine {
     this.timestepRank = 1;
     this.busy = false;
     this.lastInferMs = 0;
+    this.lastTiming = { packMs: 0, gpuMs: 0, readMs: 0, totalMs: 0 };
+    this.lastSceneDiff = null;
     this.hasOutputFrame = false;
+    this.isBatchedPair = false;
+    this.isPackedFlowMask = false;
 
     this.maxHeight = 480;
 
@@ -81,6 +85,15 @@ export class RifeOnnxEngine {
     this._outCanvas = document.createElement('canvas');
     this._outCtx = this._outCanvas.getContext('2d');
     this._hasPrevSnap = false;
+    this._srcW = 0;
+    this._srcH = 0;
+    this._prepackKey = '';
+    this._planePrevFp16 = null;
+    this._planeCurrFp16 = null;
+    this._rgbaPrev = null;
+    this._rgbaCurr = null;
+    this._hasPrepackedPair = false;
+    this._lastPackMs = 0;
   }
 
   get isReady() {
@@ -97,18 +110,114 @@ export class RifeOnnxEngine {
 
   resetSnapshots() {
     this._hasPrevSnap = false;
+    this._hasPrepackedPair = false;
     this.hasOutputFrame = false;
+    this.lastSceneDiff = null;
+  }
+
+  _ensurePrepackBuffers(w, h) {
+    const key = `${w}x${h}`;
+    if (this._prepackKey !== key) {
+      const plane3 = 3 * w * h;
+      this._planePrevFp16 = new Uint16Array(plane3);
+      this._planeCurrFp16 = new Uint16Array(plane3);
+      this._batchedImgsBuf = new Uint16Array(2 * plane3);
+      this._rgbaPrev = new Uint8Array(w * h * 4);
+      this._rgbaCurr = new Uint8Array(w * h * 4);
+      this._prepackKey = key;
+      this._hasPrepackedPair = false;
+    }
   }
 
   /**
    * Capture a new source frame into the 2-frame RIFE snapshot buffer.
+   * For VeloFlow v2 batched FP16 models, downscales ONCE directly into W×H and pre-packs FP16
+   * while computing a 0-GPU-stall 16×9 scene-cut MAD on CPU!
    */
   pushSourceSnapshot(source) {
     const sw = source.videoWidth || source.width;
     const sh = source.videoHeight || source.height;
     if (!sw || !sh) return;
+    this._srcW = sw;
+    this._srcH = sh;
 
-    // Swap prev <- curr
+    if (this.isBatchedPair && this.isFp16 && this.fixedW && this.fixedH) {
+      const tp0 = performance.now();
+      const w = this.fixedW;
+      const h = this.fixedH;
+      this._ensurePrepackBuffers(w, h);
+
+      // Swap prev <- curr (zero copy!)
+      [this._planePrevFp16, this._planeCurrFp16] = [this._planeCurrFp16, this._planePrevFp16];
+      [this._rgbaPrev, this._rgbaCurr] = [this._rgbaCurr, this._rgbaPrev];
+
+      if (this._inCanvas.width !== w || this._inCanvas.height !== h) {
+        this._inCanvas.width = w;
+        this._inCanvas.height = h;
+      }
+      this._inCtx.drawImage(source, 0, 0, w, h);
+      const rgba = this._inCtx.getImageData(0, 0, w, h).data;
+      this._rgbaCurr.set(rgba);
+
+      // Pack single frame RGB u8 -> planar FP16 via 256-entry LUT (<0.3ms!)
+      const planeSize = w * h;
+      const p2 = 2 * planeSize;
+      const dst = this._planeCurrFp16;
+      for (let i = 0; i < planeSize; i++) {
+        const j = i * 4;
+        dst[i] = U8_TO_FP16[rgba[j]];
+        dst[planeSize + i] = U8_TO_FP16[rgba[j + 1]];
+        dst[p2 + i] = U8_TO_FP16[rgba[j + 2]];
+      }
+
+      if (!this._hasPrepackedPair) {
+        this._planePrevFp16.set(dst);
+        this._rgbaPrev.set(rgba);
+        this._hasPrepackedPair = true;
+        this.lastSceneDiff = { mad: 0, blockRatio: 0 };
+      } else {
+        // Fast 16x9 CPU scene-cut diff (~0.04ms -> eliminates synchronous gl.readPixels() stall!)
+        const prevR = this._rgbaPrev;
+        let sumMad = 0;
+        let changedBlocks = 0;
+        const bx = w / 16;
+        const by = h / 9;
+        for (let gy = 0; gy < 9; gy++) {
+          const y0 = Math.floor((gy + 0.25) * by);
+          const y1 = Math.min(h - 1, Math.floor((gy + 0.75) * by));
+          for (let gx = 0; gx < 16; gx++) {
+            const x0 = Math.floor((gx + 0.25) * bx);
+            const x1 = Math.min(w - 1, Math.floor((gx + 0.75) * bx));
+            let bDiff = 0;
+            const pts = [
+              (y0 * w + x0) * 4,
+              (y0 * w + x1) * 4,
+              (y1 * w + x0) * 4,
+              (y1 * w + x1) * 4,
+            ];
+            for (let k = 0; k < 4; k++) {
+              const p = pts[k];
+              bDiff +=
+                Math.abs(rgba[p] - prevR[p]) +
+                Math.abs(rgba[p + 1] - prevR[p + 1]) +
+                Math.abs(rgba[p + 2] - prevR[p + 2]);
+            }
+            const bMad = bDiff / (4 * 3 * 255);
+            sumMad += bMad;
+            if (bMad > 0.14) changedBlocks++;
+          }
+        }
+        this.lastSceneDiff = {
+          mad: sumMad / 144,
+          blockRatio: changedBlocks / 144,
+        };
+      }
+      this._hasPrevSnap = true;
+      this._lastPackMs = performance.now() - tp0;
+      return;
+    }
+
+    // Legacy / custom .onnx path: full-res 2-frame snapshot ring
     [this._snapPrev, this._snapCurr] = [this._snapCurr, this._snapPrev];
     [this._snapPrevCtx, this._snapCurrCtx] = [this._snapCurrCtx, this._snapPrevCtx];
 
@@ -124,6 +233,7 @@ export class RifeOnnxEngine {
       this._snapPrevCtx.drawImage(source, 0, 0, sw, sh);
       this._hasPrevSnap = true;
     }
+    this.lastSceneDiff = null;
   }
 
   async _loadOrtRuntime() {
@@ -208,6 +318,8 @@ export class RifeOnnxEngine {
 
     this._inspectSchema();
     this.hasOutputFrame = false;
+    this._hasPrepackedPair = false;
+    this._prepackKey = '';
     return {
       modelName: this.modelName,
       provider: this.provider,
@@ -221,7 +333,8 @@ export class RifeOnnxEngine {
   _inspectSchema() {
     const names = this.session.inputNames || [];
     const outNames = this.session.outputNames || [];
-    this.isNeuralFlowModel = outNames.includes('flow') && outNames.includes('mask');
+    this.isPackedFlowMask = outNames.includes('flow_mask');
+    this.isNeuralFlowModel = this.isPackedFlowMask || (outNames.includes('flow') && outNames.includes('mask'));
 
     const metaRaw = this.session.inputMetadata;
     const getMeta = (idx) => {
@@ -234,15 +347,20 @@ export class RifeOnnxEngine {
     this.isFp16 = typeStr.includes('float16') || typeStr.includes('10');
 
     const dims = firstMeta.dimensions || firstMeta.shape || [];
+    const batch = Number(dims[0]);
     const fh = Number(dims[2]);
     const fw = Number(dims[3]);
     this.fixedH = Number.isFinite(fh) && fh >= 64 ? fh : 0;
     this.fixedW = Number.isFinite(fw) && fw >= 64 ? fw : 0;
+    this.isBatchedPair = names.length === 1 && batch === 2 && Number(dims[1]) === 3;
 
     this.timestepShapeMode = 'scalar1'; // 'scalar1' ([1]) | 'scalar4' ([1,1,1,1]) | 'spatial4' ([1,1,H,W])
     this.needsBackwarpGrid = names.includes('backwarp_tenGrid') || names.includes('tenFlow_div');
 
-    if (names.length === 1) {
+    if (this.isBatchedPair) {
+      this.inputChannels = 3;
+      this.inputSchema = 'batched2_flow_mask';
+    } else if (names.length === 1) {
       const ch = Number(dims[1]) || 6;
       this.inputChannels = ch;
       this.inputSchema = ch >= 7 ? `concat${ch}` : 'concat6';
@@ -321,11 +439,12 @@ export class RifeOnnxEngine {
   _getFlowBuffersForSlot(slotKey, w, h) {
     if (!this._flowPool) this._flowPool = new Map();
     let entry = this._flowPool.get(slotKey);
-    const needed = w * h * 4;
-    if (!entry || entry.flowData.length !== needed) {
+    const neededFlow = w * h * 4;
+    const neededMask = w * h;
+    if (!entry || entry.flowData.length !== neededFlow || entry.maskData.length !== neededMask) {
       entry = {
-        flowData: new Float32Array(needed),
-        maskData: new Uint8Array(needed),
+        flowData: new Float32Array(neededFlow),
+        maskData: new Uint8Array(neededMask), // compact 1-byte R8 mask (4x less upload!)
       };
       this._flowPool.set(slotKey, entry);
     }
@@ -348,21 +467,21 @@ export class RifeOnnxEngine {
    * Returns `{ kind: 'flow', width, height, flowData, maskData, alpha }` for our custom Neural-Flow model,
    * or `{ kind: 'rgb', canvas, alpha }` for standard RGB RIFE `.onnx` files.
    */
-  async interpolatePair(prevSource, currSource, alpha = 0.5, slotKey = 'default') {
-    if (!this.session || !prevSource || !currSource || this.busy) return null;
+  async interpolatePair(prevSource, currSource, alpha = 0.5, slotKey = 'default', usePrepacked = false) {
+    if (!this.session || this.busy) return null;
+    if (!usePrepacked && (!prevSource || !currSource)) return null;
     this.busy = true;
     const t0 = performance.now();
     const feeds = {};
     let results = null;
 
     try {
-      const srcW = currSource.videoWidth || currSource.width;
-      const srcH = currSource.videoHeight || currSource.height;
+      const srcW = usePrepacked ? this._srcW : (currSource.videoWidth || currSource.width);
+      const srcH = usePrepacked ? this._srcH : (currSource.videoHeight || currSource.height);
       if (!srcW || !srcH) return null;
 
       let w, h, padW, padH;
       if (this.fixedW && this.fixedH) {
-        // Static-folded Turbo model (zero dynamic Shape/Range overhead on WebGPU!)
         w = this.fixedW;
         h = this.fixedH;
         padW = w;
@@ -375,95 +494,195 @@ export class RifeOnnxEngine {
         padH = Math.ceil(h / 64) * 64;
       }
       const planeSize = padW * padH;
-
-      const d0 = this._extractRgba(prevSource, w, h);
-      const d1 = this._extractRgba(currSource, w, h);
-
       const names = this.session.inputNames;
-      if (this.isFp16 && !this.inputSchema.startsWith('concat') && w === padW && h === padH) {
-        // Ultra-fast LUT-packed native FP16 path (<0.5ms JS CPU, zero allocation!)
-        const [u0, u1] = this._getReusableInputBuffers(3 * planeSize, true);
-        const p2 = 2 * planeSize;
-        for (let i = 0; i < planeSize; i++) {
-          const j = i * 4;
-          u0[i] = U8_TO_FP16[d0[j]];
-          u0[planeSize + i] = U8_TO_FP16[d0[j + 1]];
-          u0[p2 + i] = U8_TO_FP16[d0[j + 2]];
-          u1[i] = U8_TO_FP16[d1[j]];
-          u1[planeSize + i] = U8_TO_FP16[d1[j + 1]];
-          u1[p2 + i] = U8_TO_FP16[d1[j + 2]];
-        }
-        feeds[names[0]] = new this.ort.Tensor('float16', u0, [1, 3, padH, padW]);
-        feeds[names[1]] = new this.ort.Tensor('float16', u1, [1, 3, padH, padW]);
-        if (this.inputSchema.startsWith('pair_t') && names[2]) {
-          const tVal = Math.abs(alpha - 0.5) < 1e-4 ? FP16_ONE_HALF : float32ToFloat16(alpha);
-          if (this.timestepShapeMode === 'scalar4') {
-            feeds[names[2]] = new this.ort.Tensor('float16', new Uint16Array([tVal]), [1, 1, 1, 1]);
-          } else {
-            feeds[names[2]] = new this.ort.Tensor('float16', new Uint16Array([tVal]), [1]);
+      let packMs = 0;
+
+      if (this.isBatchedPair && this.isFp16 && w === padW && h === padH) {
+        // VeloFlow Turbo v2: single batched FP16 tensor [2, 3, H, W]!
+        if (usePrepacked && this._hasPrepackedPair && this._prepackKey === `${w}x${h}`) {
+          const tp0 = performance.now();
+          const plane3 = 3 * planeSize;
+          this._batchedImgsBuf.set(this._planePrevFp16, 0);
+          this._batchedImgsBuf.set(this._planeCurrFp16, plane3);
+          feeds[names[0]] = new this.ort.Tensor('float16', this._batchedImgsBuf, [2, 3, padH, padW]);
+          packMs = this._lastPackMs + (performance.now() - tp0);
+        } else {
+          const tp0 = performance.now();
+          this._ensurePrepackBuffers(w, h);
+          const d0 = this._extractRgba(prevSource, w, h);
+          const d1 = this._extractRgba(currSource, w, h);
+          const plane3 = 3 * planeSize;
+          const p2 = 2 * planeSize;
+          const buf = this._batchedImgsBuf;
+          for (let i = 0; i < planeSize; i++) {
+            const j = i * 4;
+            buf[i] = U8_TO_FP16[d0[j]];
+            buf[planeSize + i] = U8_TO_FP16[d0[j + 1]];
+            buf[p2 + i] = U8_TO_FP16[d0[j + 2]];
+            buf[plane3 + i] = U8_TO_FP16[d1[j]];
+            buf[plane3 + planeSize + i] = U8_TO_FP16[d1[j + 1]];
+            buf[plane3 + p2 + i] = U8_TO_FP16[d1[j + 2]];
           }
+          feeds[names[0]] = new this.ort.Tensor('float16', buf, [2, 3, padH, padW]);
+          packMs = performance.now() - tp0;
         }
       } else {
-        const fillPlane = (srcRgba, outBuf, chOffset) => {
-          const inv255 = 1 / 255;
-          for (let y = 0; y < padH; y++) {
-            const sy = y < h ? y : h - 1;
-            const rowOut = y * padW;
-            const rowIn = sy * w;
-            for (let x = 0; x < padW; x++) {
-              const sx = x < w ? x : w - 1;
-              const idxIn = (rowIn + sx) * 4;
-              const idxOut = rowOut + x;
-              outBuf[chOffset * planeSize + idxOut] = srcRgba[idxIn] * inv255;
-              outBuf[(chOffset + 1) * planeSize + idxOut] = srcRgba[idxIn + 1] * inv255;
-              outBuf[(chOffset + 2) * planeSize + idxOut] = srcRgba[idxIn + 2] * inv255;
-            }
-          }
-        };
+        const tp0 = performance.now();
+        const d0 = this._extractRgba(prevSource, w, h);
+        const d1 = this._extractRgba(currSource, w, h);
 
-        if (this.inputSchema.startsWith('concat')) {
-          const ch = this.inputChannels || 6;
-          const buf = new Float32Array(ch * planeSize);
-          fillPlane(d0, buf, 0);
-          fillPlane(d1, buf, 3);
-          if (ch >= 7) buf.fill(alpha, 6 * planeSize, 7 * planeSize);
-          feeds[names[0]] = this._makeTensor(buf, [1, ch, padH, padW]);
-        } else {
-          const [b0, b1] = this._getReusableInputBuffers(3 * planeSize, false);
-          fillPlane(d0, b0, 0);
-          fillPlane(d1, b1, 0);
-          feeds[names[0]] = this._makeTensor(b0, [1, 3, padH, padW]);
-          feeds[names[1]] = this._makeTensor(b1, [1, 3, padH, padW]);
+        if (this.isFp16 && !this.inputSchema.startsWith('concat') && w === padW && h === padH) {
+          const [u0, u1] = this._getReusableInputBuffers(3 * planeSize, true);
+          const p2 = 2 * planeSize;
+          for (let i = 0; i < planeSize; i++) {
+            const j = i * 4;
+            u0[i] = U8_TO_FP16[d0[j]];
+            u0[planeSize + i] = U8_TO_FP16[d0[j + 1]];
+            u0[p2 + i] = U8_TO_FP16[d0[j + 2]];
+            u1[i] = U8_TO_FP16[d1[j]];
+            u1[planeSize + i] = U8_TO_FP16[d1[j + 1]];
+            u1[p2 + i] = U8_TO_FP16[d1[j + 2]];
+          }
+          feeds[names[0]] = new this.ort.Tensor('float16', u0, [1, 3, padH, padW]);
+          feeds[names[1]] = new this.ort.Tensor('float16', u1, [1, 3, padH, padW]);
           if (this.inputSchema.startsWith('pair_t') && names[2]) {
+            const tVal = Math.abs(alpha - 0.5) < 1e-4 ? FP16_ONE_HALF : float32ToFloat16(alpha);
             if (this.timestepShapeMode === 'scalar4') {
-              feeds[names[2]] = this._makeTensor(new Float32Array([alpha]), [1, 1, 1, 1]);
-            } else if (this.timestepShapeMode === 'spatial4') {
-              const tp = new Float32Array(planeSize);
-              tp.fill(alpha);
-              feeds[names[2]] = this._makeTensor(tp, [1, 1, padH, padW]);
+              feeds[names[2]] = new this.ort.Tensor('float16', new Uint16Array([tVal]), [1, 1, 1, 1]);
             } else {
-              feeds[names[2]] = this._makeTensor(new Float32Array([alpha]), [1]);
+              feeds[names[2]] = new this.ort.Tensor('float16', new Uint16Array([tVal]), [1]);
             }
           }
-          if (this.needsBackwarpGrid) {
-            if (names.includes('tenFlow_div')) {
-              feeds.tenFlow_div = this._makeTensor(new Float32Array([(padW - 1) / 2, (padH - 1) / 2]), [2]);
+        } else {
+          const fillPlane = (srcRgba, outBuf, chOffset) => {
+            const inv255 = 1 / 255;
+            for (let y = 0; y < padH; y++) {
+              const sy = y < h ? y : h - 1;
+              const rowOut = y * padW;
+              const rowIn = sy * w;
+              for (let x = 0; x < padW; x++) {
+                const sx = x < w ? x : w - 1;
+                const idxIn = (rowIn + sx) * 4;
+                const idxOut = rowOut + x;
+                outBuf[chOffset * planeSize + idxOut] = srcRgba[idxIn] * inv255;
+                outBuf[(chOffset + 1) * planeSize + idxOut] = srcRgba[idxIn + 1] * inv255;
+                outBuf[(chOffset + 2) * planeSize + idxOut] = srcRgba[idxIn + 2] * inv255;
+              }
             }
-            if (names.includes('backwarp_tenGrid')) {
-              feeds.backwarp_tenGrid = this._makeTensor(this._getBackwarpGrid(padW, padH), [1, 2, padH, padW]);
+          };
+
+          if (this.inputSchema.startsWith('concat')) {
+            const ch = this.inputChannels || 6;
+            const buf = new Float32Array(ch * planeSize);
+            fillPlane(d0, buf, 0);
+            fillPlane(d1, buf, 3);
+            if (ch >= 7) buf.fill(alpha, 6 * planeSize, 7 * planeSize);
+            feeds[names[0]] = this._makeTensor(buf, [1, ch, padH, padW]);
+          } else {
+            const [b0, b1] = this._getReusableInputBuffers(3 * planeSize, false);
+            fillPlane(d0, b0, 0);
+            fillPlane(d1, b1, 0);
+            feeds[names[0]] = this._makeTensor(b0, [1, 3, padH, padW]);
+            feeds[names[1]] = this._makeTensor(b1, [1, 3, padH, padW]);
+            if (this.inputSchema.startsWith('pair_t') && names[2]) {
+              if (this.timestepShapeMode === 'scalar4') {
+                feeds[names[2]] = this._makeTensor(new Float32Array([alpha]), [1, 1, 1, 1]);
+              } else if (this.timestepShapeMode === 'spatial4') {
+                const tp = new Float32Array(planeSize);
+                tp.fill(alpha);
+                feeds[names[2]] = this._makeTensor(tp, [1, 1, padH, padW]);
+              } else {
+                feeds[names[2]] = this._makeTensor(new Float32Array([alpha]), [1]);
+              }
+            }
+            if (this.needsBackwarpGrid) {
+              if (names.includes('tenFlow_div')) {
+                feeds.tenFlow_div = this._makeTensor(new Float32Array([(padW - 1) / 2, (padH - 1) / 2]), [2]);
+              }
+              if (names.includes('backwarp_tenGrid')) {
+                feeds.backwarp_tenGrid = this._makeTensor(this._getBackwarpGrid(padW, padH), [1, 2, padH, padW]);
+              }
             }
           }
         }
+        packMs = performance.now() - tp0;
       }
 
+      const tGpu0 = performance.now();
       results = await this.session.run(feeds);
+      const gpuMs = performance.now() - tGpu0;
 
-      // Fast Native-Resolution Neural-Flow Path (VeloFlow custom ONNX model!)
+      // VeloFlow Turbo v2: single half-res packed tensor flow_mask [1, 5, H/2, W/2] (1 single getData()!)
+      if (this.isPackedFlowMask && results.flow_mask) {
+        const tRead0 = performance.now();
+        const fmT = results.flow_mask;
+        const raw = typeof fmT.getData === 'function' ? await fmT.getData() : fmT.data;
+        const decodeU16 = String(fmT.type || '').includes('float16') && (raw instanceof Uint16Array);
+        const lut = decodeU16 ? getFp16ToF32Lut() : null;
+
+        const dims = fmT.dims || [1, 5, padH >> 1, padW >> 1];
+        const outH = dims[dims.length - 2];
+        const outW = dims[dims.length - 1];
+        const outPlane = outH * outW;
+
+        const { flowData, maskData } = this._getFlowBuffersForSlot(slotKey, outW, outH);
+        const sx = srcW / outW;
+        const sy = srcH / outH;
+        const p2 = 2 * outPlane;
+        const p3 = 3 * outPlane;
+        const p4 = 4 * outPlane;
+
+        if (decodeU16) {
+          for (let y = 0; y < outH; y++) {
+            const rSrc = y * outW;
+            const rDst = (outH - 1 - y) * outW;
+            for (let x = 0; x < outW; x++) {
+              const i = rSrc + x;
+              const idx = rDst + x;
+              const j = idx * 4;
+              flowData[j]     =  lut[raw[i]] * sx;
+              flowData[j + 1] = -lut[raw[outPlane + i]] * sy;
+              flowData[j + 2] =  lut[raw[p2 + i]] * sx;
+              flowData[j + 3] = -lut[raw[p3 + i]] * sy;
+              const mv = lut[raw[p4 + i]];
+              maskData[idx] = mv <= 0 ? 0 : mv >= 1 ? 255 : (mv * 255 + 0.5) | 0;
+            }
+          }
+        } else {
+          for (let y = 0; y < outH; y++) {
+            const rSrc = y * outW;
+            const rDst = (outH - 1 - y) * outW;
+            for (let x = 0; x < outW; x++) {
+              const i = rSrc + x;
+              const idx = rDst + x;
+              const j = idx * 4;
+              flowData[j]     =  raw[i] * sx;
+              flowData[j + 1] = -raw[outPlane + i] * sy;
+              flowData[j + 2] =  raw[p2 + i] * sx;
+              flowData[j + 3] = -raw[p3 + i] * sy;
+              const mv = raw[p4 + i];
+              maskData[idx] = mv <= 0 ? 0 : mv >= 1 ? 255 : (mv * 255 + 0.5) | 0;
+            }
+          }
+        }
+
+        const readMs = performance.now() - tRead0;
+        const totalMs = packMs + gpuMs + readMs;
+        this.hasOutputFrame = true;
+        this.lastInferMs = totalMs;
+        this.lastTiming = { packMs, gpuMs, readMs, totalMs };
+        return { kind: 'flow', width: outW, height: outH, flowData, maskData, alpha };
+      }
+
+      // Legacy v1 Neural-Flow Path (flow + mask separate outputs; parallel Promise.all readback!)
       if (this.isNeuralFlowModel) {
+        const tRead0 = performance.now();
         const flowT = results.flow;
         const maskT = results.mask;
-        const fRaw = typeof flowT.getData === 'function' ? await flowT.getData() : flowT.data;
-        const mRaw = typeof maskT.getData === 'function' ? await maskT.getData() : maskT.data;
+        const [fRaw, mRaw] = await Promise.all([
+          typeof flowT.getData === 'function' ? flowT.getData() : flowT.data,
+          typeof maskT.getData === 'function' ? maskT.getData() : maskT.data,
+        ]);
         const fDecodeU16 = String(flowT.type || '').includes('float16') && (fRaw instanceof Uint16Array);
         const mDecodeU16 = String(maskT.type || '').includes('float16') && (mRaw instanceof Uint16Array);
         const lut = (fDecodeU16 || mDecodeU16) ? getFp16ToF32Lut() : null;
@@ -481,55 +700,31 @@ export class RifeOnnxEngine {
         const p2 = 2 * outPlane;
         const p3 = 3 * outPlane;
 
-        // Flip Y while packing because WebGL2 ignores UNPACK_FLIP_Y_WEBGL on TypedArrays,
-        // and negate dy so flow is directly in WebGL2 UV-up pixel coordinates (+X right, +Y up)!
-        if (fDecodeU16 && mDecodeU16) {
-          for (let y = 0; y < cropH; y++) {
-            const rSrc = y * outW;
-            const rDst = (cropH - 1 - y) * cropW;
-            for (let x = 0; x < cropW; x++) {
-              const i = rSrc + x;
-              const j = (rDst + x) * 4;
-              flowData[j]     =  lut[fRaw[i]] * sx;
-              flowData[j + 1] = -lut[fRaw[outPlane + i]] * sy;
-              flowData[j + 2] =  lut[fRaw[p2 + i]] * sx;
-              flowData[j + 3] = -lut[fRaw[p3 + i]] * sy;
-
-              const mv = lut[mRaw[i]];
-              const mu8 = mv <= 0 ? 0 : mv >= 1 ? 255 : (mv * 255 + 0.5) | 0;
-              maskData[j] = mu8;
-              maskData[j + 1] = mu8;
-              maskData[j + 2] = mu8;
-              maskData[j + 3] = 255;
-            }
-          }
-        } else {
-          for (let y = 0; y < cropH; y++) {
-            const rSrc = y * outW;
-            const rDst = (cropH - 1 - y) * cropW;
-            for (let x = 0; x < cropW; x++) {
-              const i = rSrc + x;
-              const j = (rDst + x) * 4;
-              flowData[j]     =  (fDecodeU16 ? lut[fRaw[i]] : fRaw[i]) * sx;
-              flowData[j + 1] = -(fDecodeU16 ? lut[fRaw[outPlane + i]] : fRaw[outPlane + i]) * sy;
-              flowData[j + 2] =  (fDecodeU16 ? lut[fRaw[p2 + i]] : fRaw[p2 + i]) * sx;
-              flowData[j + 3] = -(fDecodeU16 ? lut[fRaw[p3 + i]] : fRaw[p3 + i]) * sy;
-
-              const mv = mDecodeU16 ? lut[mRaw[i]] : mRaw[i];
-              const mu8 = mv <= 0 ? 0 : mv >= 1 ? 255 : (mv * 255 + 0.5) | 0;
-              maskData[j] = mu8;
-              maskData[j + 1] = mu8;
-              maskData[j + 2] = mu8;
-              maskData[j + 3] = 255;
-            }
+        for (let y = 0; y < cropH; y++) {
+          const rSrc = y * outW;
+          const rDst = (cropH - 1 - y) * cropW;
+          for (let x = 0; x < cropW; x++) {
+            const i = rSrc + x;
+            const idx = rDst + x;
+            const j = idx * 4;
+            flowData[j]     =  (fDecodeU16 ? lut[fRaw[i]] : fRaw[i]) * sx;
+            flowData[j + 1] = -(fDecodeU16 ? lut[fRaw[outPlane + i]] : fRaw[outPlane + i]) * sy;
+            flowData[j + 2] =  (fDecodeU16 ? lut[fRaw[p2 + i]] : fRaw[p2 + i]) * sx;
+            flowData[j + 3] = -(fDecodeU16 ? lut[fRaw[p3 + i]] : fRaw[p3 + i]) * sy;
+            const mv = mDecodeU16 ? lut[mRaw[i]] : mRaw[i];
+            maskData[idx] = mv <= 0 ? 0 : mv >= 1 ? 255 : (mv * 255 + 0.5) | 0;
           }
         }
+        const readMs = performance.now() - tRead0;
+        const totalMs = performance.now() - t0;
         this.hasOutputFrame = true;
-        this.lastInferMs = performance.now() - t0;
+        this.lastInferMs = totalMs;
+        this.lastTiming = { packMs, gpuMs, readMs, totalMs };
         return { kind: 'flow', width: cropW, height: cropH, flowData, maskData, alpha };
       }
 
       // Standard RGB RIFE fallback path (supports any user-picked RGB RIFE .onnx model!)
+      const tRead0 = performance.now();
       const outTensor = results[this.session.outputNames[0]];
       const outData = typeof outTensor.getData === 'function' ? await outTensor.getData() : outTensor.data;
       const outDecodeU16 = String(outTensor.type || '').includes('float16') && (outData instanceof Uint16Array);
@@ -562,8 +757,11 @@ export class RifeOnnxEngine {
       }
       ctx.putImageData(imgData, 0, 0);
       this._outCanvas = canvas;
+      const readMs = performance.now() - tRead0;
+      const totalMs = performance.now() - t0;
       this.hasOutputFrame = true;
-      this.lastInferMs = performance.now() - t0;
+      this.lastInferMs = totalMs;
+      this.lastTiming = { packMs, gpuMs, readMs, totalMs };
       return { kind: 'rgb', canvas, alpha };
     } finally {
       for (const k of Object.keys(feeds)) {
@@ -583,6 +781,9 @@ export class RifeOnnxEngine {
    */
   async interpolateLatest(alpha = 0.5, slotKey = 'default') {
     if (!this._hasPrevSnap) return null;
-    return this.interpolatePair(this._snapPrev, this._snapCurr, alpha, slotKey);
+    if (this.isBatchedPair && this.isFp16 && this._hasPrepackedPair) {
+      return this.interpolatePair(null, null, alpha, slotKey, true);
+    }
+    return this.interpolatePair(this._snapPrev, this._snapCurr, alpha, slotKey, false);
   }
 }
