@@ -18,6 +18,12 @@ const MODE_LABELS = {
   [INTERP_MODES.rife]: 'RIFE Neural',
 };
 
+const SPEED_STEPS = [0.1, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
+
+function formatSpeed(speed) {
+  return `${Number(speed.toFixed(2))}×`;
+}
+
 function formatTime(sec) {
   if (!Number.isFinite(sec) || sec < 0) return '0:00';
   const m = Math.floor(sec / 60);
@@ -177,6 +183,9 @@ class VeloFrameApp {
       btnFullscreenFab: document.getElementById('btn-fullscreen-fab'),
       fsDock: document.getElementById('fs-dock'),
       btnFsPlay: document.getElementById('btn-fs-play'),
+      btnFsSpeedDown: document.getElementById('btn-fs-speed-down'),
+      btnFsSpeedVal: document.getElementById('btn-fs-speed-val'),
+      btnFsSpeedUp: document.getElementById('btn-fs-speed-up'),
       fsSourceBtns: Array.from(document.querySelectorAll('[data-fs-source]')),
       btnFsFill: document.getElementById('btn-fs-fill'),
       btnFsSplit: document.getElementById('btn-fs-split'),
@@ -354,11 +363,7 @@ class VeloFrameApp {
 
     this.dom.speedBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.playbackSpeed = parseFloat(btn.dataset.speed);
-        this.dom.speedBtns.forEach((b) => b.classList.toggle('active', b === btn));
-        if (this.sourceKind === 'file') {
-          this.videoEl.playbackRate = this.playbackSpeed;
-        }
+        this._setPlaybackSpeed(parseFloat(btn.dataset.speed));
       });
     });
 
@@ -564,6 +569,9 @@ class VeloFrameApp {
     this.dom.btnFullscreenFab?.addEventListener('click', () => this._setFullscreen(true));
     this.dom.btnFsExit?.addEventListener('click', () => this._setFullscreen(false));
     this.dom.btnFsPlay?.addEventListener('click', () => this._togglePlay());
+    this.dom.btnFsSpeedDown?.addEventListener('click', () => this._stepPlaybackSpeed(-1));
+    this.dom.btnFsSpeedVal?.addEventListener('click', () => this._setPlaybackSpeed(1));
+    this.dom.btnFsSpeedUp?.addEventListener('click', () => this._stepPlaybackSpeed(1));
     this.canvas.addEventListener('dblclick', () => this._setFullscreen(!this.isTheater));
     this.dom.fsSourceBtns.forEach((btn) => {
       btn.addEventListener('click', () => this._activateSyntheticSource(btn.dataset.fsSource));
@@ -603,7 +611,7 @@ class VeloFrameApp {
       setTimeout(() => this._updateSplitHandlePosition(), 80);
     });
 
-    // Keyboard shortcuts: Space (play/pause), F (fullscreen toggle), H (toggle badges), Esc (exit fullscreen)
+    // Keyboard shortcuts: Space (play/pause), F (fullscreen toggle), H (toggle badges), [/] or -/+ (speed), Esc (exit fullscreen)
     window.addEventListener('keydown', (e) => {
       if (['INPUT', 'SELECT', 'BUTTON'].includes(document.activeElement?.tagName)) return;
       if (e.code === 'Space') {
@@ -616,6 +624,12 @@ class VeloFrameApp {
         this.fsHudHidden = !this.fsHudHidden;
         this.viewportWrap.classList.toggle('hud-hidden', this.fsHudHidden);
         this._syncFullscreenDock();
+      } else if (e.key === '[' || e.key === '-') {
+        e.preventDefault();
+        this._stepPlaybackSpeed(-1);
+      } else if (e.key === ']' || e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        this._stepPlaybackSpeed(1);
       } else if (e.key === 'Escape' && this.isTheater) {
         this._setFullscreen(false);
       }
@@ -625,6 +639,35 @@ class VeloFrameApp {
       if (this.isTheater) this._applyVideoFillMode();
       this._updateSplitHandlePosition();
     });
+  }
+
+  _setPlaybackSpeed(speed) {
+    const min = SPEED_STEPS[0];
+    const max = SPEED_STEPS[SPEED_STEPS.length - 1];
+    const clamped = Math.max(min, Math.min(max, Number(speed) || 1));
+    this.playbackSpeed = clamped;
+    this.dom.speedBtns.forEach((b) => {
+      const val = parseFloat(b.dataset.speed);
+      b.classList.toggle('active', Math.abs(val - clamped) < 1e-4);
+    });
+    if (this.sourceKind === 'file') {
+      this.videoEl.playbackRate = this.playbackSpeed;
+    }
+    this._syncFullscreenDock();
+  }
+
+  _stepPlaybackSpeed(delta) {
+    let idx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < SPEED_STEPS.length; i++) {
+      const d = Math.abs(SPEED_STEPS[i] - this.playbackSpeed);
+      if (d < bestDist) {
+        bestDist = d;
+        idx = i;
+      }
+    }
+    const nextIdx = Math.max(0, Math.min(SPEED_STEPS.length - 1, idx + delta));
+    this._setPlaybackSpeed(SPEED_STEPS[nextIdx]);
   }
 
   _applyVideoFillMode() {
@@ -682,6 +725,16 @@ class VeloFrameApp {
   _syncFullscreenDock() {
     if (!this.dom.fsDock) return;
     this.dom.btnFsPlay.textContent = this.isPlaying ? 'Pause' : 'Play';
+    if (this.dom.btnFsSpeedVal) {
+      this.dom.btnFsSpeedVal.textContent = formatSpeed(this.playbackSpeed);
+      this.dom.btnFsSpeedVal.classList.toggle('active', Math.abs(this.playbackSpeed - 1) > 1e-4);
+    }
+    if (this.dom.btnFsSpeedDown) {
+      this.dom.btnFsSpeedDown.disabled = this.playbackSpeed <= SPEED_STEPS[0] + 1e-4;
+    }
+    if (this.dom.btnFsSpeedUp) {
+      this.dom.btnFsSpeedUp.disabled = this.playbackSpeed >= SPEED_STEPS[SPEED_STEPS.length - 1] - 1e-4;
+    }
     this.dom.fsSourceBtns.forEach((b) => b.classList.toggle('active', b.dataset.fsSource === this.sourceKind));
     if (this.dom.btnFsFill) {
       this.dom.btnFsFill.textContent = this.fsFillMode ? 'Fill Screen' : 'Fit Video';

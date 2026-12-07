@@ -469,6 +469,12 @@ input {
   opacity: 1;
 }
 
+@media (hover: none) {
+  .fs-dock {
+    opacity: 0.92;
+  }
+}
+
 .fs-dock[hidden] {
   display: none;
 }
@@ -486,15 +492,47 @@ input {
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
-.fs-btn:hover {
+.fs-btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.12);
   color: var(--text-primary);
+}
+
+.fs-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 .fs-btn.active {
   background: var(--accent-dim);
   border-color: rgba(34, 197, 94, 0.45);
   color: var(--accent);
+}
+
+.fs-speed-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 7px;
+  padding: 2px;
+  flex-shrink: 0;
+}
+
+.fs-speed-step {
+  padding: 4px 8px;
+  min-width: 26px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--text-primary);
+}
+
+.fs-speed-val {
+  padding: 4px 7px;
+  min-width: 44px;
+  text-align: center;
+  background: transparent;
+  color: var(--text-primary);
 }
 
 .fs-exit {
@@ -506,6 +544,7 @@ input {
   width: 1px;
   height: 18px;
   background: rgba(255, 255, 255, 0.12);
+  flex-shrink: 0;
 }
 
 .fs-readout {

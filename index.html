@@ -105,6 +105,11 @@
             <!-- Floating Fullscreen Control Dock (visible in Fullscreen/Theater mode) -->
             <div id="fs-dock" class="fs-dock" hidden>
               <button id="btn-fs-play" class="fs-btn" type="button" title="Play / Pause (Space)">Pause</button>
+              <div class="fs-speed-group" role="group" aria-label="Playback speed">
+                <button id="btn-fs-speed-down" class="fs-btn fs-speed-step" type="button" title="Decrease speed ([ or -)" aria-label="Decrease speed">−</button>
+                <button id="btn-fs-speed-val" class="fs-btn fs-speed-val mono" type="button" title="Reset speed to 1×">1×</button>
+                <button id="btn-fs-speed-up" class="fs-btn fs-speed-step" type="button" title="Increase speed (] or +)" aria-label="Increase speed">+</button>
+              </div>
               <span class="fs-sep"></span>
               <button class="fs-btn active" data-fs-source="carplay-nav" type="button">CarPlay 3D</button>
               <button class="fs-btn" data-fs-source="android-auto" type="button">Android Auto</button>
