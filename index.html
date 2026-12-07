@@ -292,14 +292,17 @@
             <div class="rife-box">
               <div class="rife-head">
                 <span class="rife-title">RIFE Neural (.onnx)</span>
-                <span id="rife-provider-badge" class="rife-badge mono">NOT LOADED</span>
+                <span id="rife-provider-badge" class="rife-badge mono">READY TO LOAD</span>
               </div>
+              <button id="btn-load-builtin-rife" class="btn-primary full-width" type="button">
+                Load Built-in RIFE v4.25-Lite (21 MB)
+              </button>
               <button id="btn-load-rife" class="btn-secondary full-width" type="button">
-                Load RIFE .onnx from Downloads
+                Or Pick Custom .onnx File
               </button>
               <input id="rife-file-input" type="file" hidden />
               <div id="rife-status" class="rife-status muted">
-                Pick a RIFE v4.15-lite / v4.25-lite .onnx file to run neural interpolation via WebGPU.
+                Bundled rife_v425lite.onnx ready — 3.6× faster & crisp text via WebGPU.
               </div>
               <div class="control-row">
                 <div class="control-label-row">
@@ -307,8 +310,8 @@
                   <span id="val-rife-ms" class="mono muted">—</span>
                 </div>
                 <div class="seg-group" role="group" aria-label="RIFE neural inference resolution">
-                  <button class="chip-btn active" data-rife-height="360" type="button">360p Fast</button>
-                  <button class="chip-btn" data-rife-height="480" type="button">480p</button>
+                  <button class="chip-btn" data-rife-height="360" type="button">360p Fast</button>
+                  <button class="chip-btn active" data-rife-height="480" type="button">480p</button>
                   <button class="chip-btn" data-rife-height="720" type="button">720p</button>
                 </div>
               </div>

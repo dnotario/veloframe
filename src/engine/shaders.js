@@ -87,46 +87,74 @@ void main() {
   vec3 c1 = texture(uCurr, vUv).rgb;
   float diffC = maxDiff(c0, c1);
 
-  vec3 l0 = texture(uPrev, vUv - vec2(uTexelSize.x, 0.0)).rgb;
-  vec3 r0 = texture(uPrev, vUv + vec2(uTexelSize.x, 0.0)).rgb;
-  vec3 u0 = texture(uPrev, vUv + vec2(0.0, uTexelSize.y)).rgb;
-  vec3 d0 = texture(uPrev, vUv - vec2(0.0, uTexelSize.y)).rgb;
+  // Check 1px and 2px neighborhoods so moving edges immediately unlock adjacent pixels
+  vec2 o1 = uTexelSize;
+  vec2 o2 = uTexelSize * 2.0;
 
-  vec3 l1 = texture(uCurr, vUv - vec2(uTexelSize.x, 0.0)).rgb;
-  vec3 r1 = texture(uCurr, vUv + vec2(uTexelSize.x, 0.0)).rgb;
-  vec3 u1 = texture(uCurr, vUv + vec2(0.0, uTexelSize.y)).rgb;
-  vec3 d1 = texture(uCurr, vUv - vec2(0.0, uTexelSize.y)).rgb;
+  vec3 l0 = texture(uPrev, vUv - vec2(o1.x, 0.0)).rgb;
+  vec3 r0 = texture(uPrev, vUv + vec2(o1.x, 0.0)).rgb;
+  vec3 u0 = texture(uPrev, vUv + vec2(0.0, o1.y)).rgb;
+  vec3 d0 = texture(uPrev, vUv - vec2(0.0, o1.y)).rgb;
 
-  float neighDiff = max(
+  vec3 l1 = texture(uCurr, vUv - vec2(o1.x, 0.0)).rgb;
+  vec3 r1 = texture(uCurr, vUv + vec2(o1.x, 0.0)).rgb;
+  vec3 u1 = texture(uCurr, vUv + vec2(0.0, o1.y)).rgb;
+  vec3 d1 = texture(uCurr, vUv - vec2(0.0, o1.y)).rgb;
+
+  float diff1 = max(
     max(maxDiff(l0, l1), maxDiff(r0, r1)),
     max(maxDiff(u0, u1), maxDiff(d0, d1))
   );
-  float localDiff = max(diffC, neighDiff * 0.85);
 
-  // Measure crisp local contrast (text strokes, HUD borders, icon edges)
-  float contrast = max(
+  float diff2 = max(
+    max(
+      maxDiff(texture(uPrev, vUv + vec2( o2.x,  o2.y)).rgb, texture(uCurr, vUv + vec2( o2.x,  o2.y)).rgb),
+      maxDiff(texture(uPrev, vUv + vec2(-o2.x,  o2.y)).rgb, texture(uCurr, vUv + vec2(-o2.x,  o2.y)).rgb)
+    ),
+    max(
+      maxDiff(texture(uPrev, vUv + vec2( o2.x, -o2.y)).rgb, texture(uCurr, vUv + vec2( o2.x, -o2.y)).rgb),
+      maxDiff(texture(uPrev, vUv + vec2(-o2.x, -o2.y)).rgb, texture(uCurr, vUv + vec2(-o2.x, -o2.y)).rgb)
+    )
+  );
+  float localDiff = max(diffC, max(diff1 * 0.9, diff2 * 0.75));
+
+  // Multi-scale local structure (1px strokes + 4px nearby text/icon/card borders).
+  // Featureless flat areas (asphalt, sky, route interior) have near-zero structure and MUST NOT lock!
+  float contrast1 = max(
     max(maxDiff(c1, l1), maxDiff(c1, r1)),
     max(maxDiff(c1, u1), maxDiff(c1, d1))
   );
+  vec2 o4 = uTexelSize * 4.0;
+  float contrast4 = max(
+    max(
+      maxDiff(c1, texture(uCurr, vUv + vec2( o4.x, 0.0)).rgb),
+      maxDiff(c1, texture(uCurr, vUv - vec2( o4.x, 0.0)).rgb)
+    ),
+    max(
+      maxDiff(c1, texture(uCurr, vUv + vec2(0.0,  o4.y)).rgb),
+      maxDiff(c1, texture(uCurr, vUv - vec2(0.0,  o4.y)).rgb)
+    )
+  );
+  float structure = max(contrast1, contrast4 * 0.75);
 
-  float instantStatic = 1.0 - smoothstep(uStaticThresh * 0.65, uStaticThresh * 1.45, localDiff);
+  float instantStatic = 1.0 - smoothstep(uStaticThresh * 0.35, uStaticThresh * 0.85, localDiff);
 
   float prevPersist = texture(uPrevMask, vUv).g;
   float persist;
   if (uResetMask > 0.5) {
-    persist = instantStatic * 0.55;
-  } else if (instantStatic > 0.5) {
-    persist = min(1.0, prevPersist + 0.30);
+    persist = instantStatic * 0.35;
+  } else if (instantStatic > 0.72) {
+    persist = min(1.0, prevPersist + 0.22);
   } else {
-    persist = max(0.0, prevPersist - 0.72);
+    persist = max(0.0, prevPersist - 0.90);
   }
 
-  // Lock static textured UI edges immediately, and persistent flat HUD panels after ~3 source frames
-  float edgeTerm = smoothstep(0.025, 0.095, contrast);
-  float persistTerm = smoothstep(0.55, 0.88, persist);
-  float hudLock = instantStatic * clamp(edgeTerm + persistTerm, 0.0, 1.0);
+  // Only lock persistent structured static UI elements (text, icons, borders, card edges) — NEVER slow distant map labels!
+  float structTerm = smoothstep(0.04, 0.12, structure);
+  float persistGate = smoothstep(0.62, 0.88, persist);
+  float hudLock = instantStatic * structTerm * persistGate;
 
-  fragColor = vec4(hudLock, persist, contrast, diffC);
+  fragColor = vec4(hudLock, persist, contrast1, diffC);
 }
 `;
 
@@ -486,7 +514,8 @@ vec3 sampleSharp(sampler2D tex, vec2 uv) {
   vec3 bil = texture(tex, clampedUv).rgb;
   if (uSharpness < 0.02) return bil;
 
-  vec2 texPos = clampedUv * uResolution - 0.5;
+  vec2 texSize = max(vec2(1.0), vec2(textureSize(tex, 0)));
+  vec2 texPos = clampedUv * texSize - 0.5;
   vec2 f = fract(texPos);
   vec2 base = floor(texPos) + 0.5;
 
@@ -498,9 +527,9 @@ vec3 sampleSharp(sampler2D tex, vec2 uv) {
   vec2 w12 = w1 + w2;
   vec2 off12 = w2 / max(w12, vec2(1e-5));
 
-  vec2 tc0  = (base - 1.0) / uResolution;
-  vec2 tc12 = (base + off12) / uResolution;
-  vec2 tc3  = (base + 2.0) / uResolution;
+  vec2 tc0  = (base - 1.0) / texSize;
+  vec2 tc12 = (base + off12) / texSize;
+  vec2 tc3  = (base + 2.0) / texSize;
 
   vec3 s0 = texture(tex, clamp(vec2(tc12.x, tc0.y), 0.0, 1.0)).rgb;
   vec3 s1 = texture(tex, clamp(vec2(tc0.x, tc12.y), 0.0, 1.0)).rgb;
@@ -517,7 +546,7 @@ vec3 sampleSharp(sampler2D tex, vec2 uv) {
   vec3 catmull = (s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4)
                / (cw0 + cw1 + cw2 + cw3 + cw4);
 
-  vec2 px = 1.0 / uResolution;
+  vec2 px = 1.0 / texSize;
   vec3 n0 = texture(tex, clamp(clampedUv + vec2(-0.5, -0.5) * px, 0.0, 1.0)).rgb;
   vec3 n1 = texture(tex, clamp(clampedUv + vec2( 0.5, -0.5) * px, 0.0, 1.0)).rgb;
   vec3 n2 = texture(tex, clamp(clampedUv + vec2(-0.5,  0.5) * px, 0.0, 1.0)).rgb;
@@ -602,6 +631,26 @@ vec3 synthDenseFlow(vec2 uv, float alpha) {
   return mix(s0, s1, alpha);
 }
 
+vec3 sampleRifeCrisp(vec2 uv) {
+  vec3 base = sampleSharp(uRifeTex, uv);
+  vec2 rSize = max(vec2(1.0), vec2(textureSize(uRifeTex, 0)));
+  // Apply gentle clamped Contrast-Adaptive Sharpening (CAS) only when upscaling lower-res RIFE
+  float upscaleFactor = clamp((uResolution.y / rSize.y - 1.0) * 0.85, 0.0, 1.0);
+  if (upscaleFactor < 0.05 || uSharpness < 0.05) return base;
+
+  vec2 px = 1.0 / rSize;
+  vec3 n = texture(uRifeTex, clamp(uv + vec2(0.0,  px.y), 0.0, 1.0)).rgb;
+  vec3 s = texture(uRifeTex, clamp(uv + vec2(0.0, -px.y), 0.0, 1.0)).rgb;
+  vec3 e = texture(uRifeTex, clamp(uv + vec2( px.x, 0.0), 0.0, 1.0)).rgb;
+  vec3 w = texture(uRifeTex, clamp(uv + vec2(-px.x, 0.0), 0.0, 1.0)).rgb;
+
+  vec3 mn = min(base, min(min(n, s), min(e, w)));
+  vec3 mx = max(base, max(max(n, s), max(e, w)));
+  vec3 blur = 0.25 * (n + s + e + w);
+  float amt = 0.38 * upscaleFactor * uSharpness;
+  return clamp(base + (base - blur) * amt, mn, mx);
+}
+
 vec3 synthRife(vec2 uv, float alpha) {
   if (uHasRife == 0) return synthUIAware(uv, alpha);
   if (uIsSceneCut > 0.5) {
@@ -609,15 +658,28 @@ vec3 synthRife(vec2 uv, float alpha) {
   }
   vec3 raw0 = texture(uPrev, uv).rgb;
   vec3 raw1 = texture(uCurr, uv).rgb;
-  // Exact native source frames near frame boundaries
-  if (alpha < 0.08) return raw0;
-  if (alpha > 0.92) return raw1;
+  // Exact native source frames at boundaries (smooth 3% fade avoids hard pop)
+  if (alpha <= 0.01) return raw0;
+  if (alpha >= 0.99) return raw1;
 
-  vec3 rifeCol = sampleSharp(uRifeTex, uv);
-  // Keep static CarPlay/Android Auto HUD chrome 100% native-resolution razor sharp even when RIFE runs at 360p/480p!
-  float hudLock = texture(uStaticMask, uv).r * uStaticLockStrength;
-  float hudBlend = smoothstep(0.45, 0.82, hudLock);
-  return mix(rifeCol, mix(raw0, raw1, alpha), hudBlend);
+  vec3 rifeCol = sampleRifeCrisp(uv);
+
+  // Keep true static CarPlay/Android Auto HUD chrome 100% native-resolution razor sharp,
+  // while NEVER overwriting a moving RIFE object crossing featureless background!
+  vec4 maskInfo = texture(uStaticMask, uv);
+  float hudLock = maskInfo.r * uStaticLockStrength;
+  float localContrast = maskInfo.b;
+  float rifeVsStatic = min(l1Diff(rifeCol, raw0), l1Diff(rifeCol, raw1));
+  float flatMovingGuard = 1.0 - (1.0 - smoothstep(0.02, 0.06, localContrast)) * smoothstep(0.04, 0.14, rifeVsStatic);
+  float hudBlend = smoothstep(0.45, 0.80, hudLock) * flatMovingGuard;
+
+  vec3 outCol = mix(rifeCol, mix(raw0, raw1, alpha), hudBlend);
+  // Smooth micro-feather into exact raw0/raw1 near 0.0 and 1.0
+  float edgeIn = smoothstep(0.01, 0.06, alpha);
+  float edgeOut = smoothstep(0.99, 0.94, alpha);
+  outCol = mix(raw0, outCol, edgeIn);
+  outCol = mix(raw1, outCol, edgeOut);
+  return outCol;
 }
 
 vec3 renderMode(int mode, vec2 uv, float alpha) {

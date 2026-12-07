@@ -54,8 +54,7 @@ export class RifeOnnxEngine {
     this.lastInferMs = 0;
     this.hasOutputFrame = false;
 
-    const isMobile = /Android|iPhone|iPad|Pixel/i.test(navigator.userAgent || '');
-    this.maxHeight = isMobile ? 360 : 480;
+    this.maxHeight = 480;
 
     // 2-frame snapshot ring so async RIFE inference reads stable source frames
     this._snapPrev = document.createElement('canvas');
@@ -200,12 +199,20 @@ export class RifeOnnxEngine {
 
   _inspectSchema() {
     const names = this.session.inputNames || [];
-    const metaMap = this.session.inputMetadata || {};
-    const firstMeta = metaMap[names[0]] || {};
+    const metaRaw = this.session.inputMetadata;
+    const getMeta = (idx) => {
+      if (!metaRaw) return {};
+      if (Array.isArray(metaRaw)) return metaRaw[idx] || {};
+      return metaRaw[names[idx]] || {};
+    };
+    const firstMeta = getMeta(0);
     const typeStr = String(firstMeta.type || '').toLowerCase();
     this.isFp16 = typeStr.includes('float16') || typeStr.includes('10');
 
     const dims = firstMeta.dimensions || firstMeta.shape || [];
+    this.timestepShapeMode = 'scalar1'; // 'scalar1' ([1]) | 'scalar4' ([1,1,1,1]) | 'spatial4' ([1,1,H,W])
+    this.needsBackwarpGrid = names.includes('backwarp_tenGrid') || names.includes('tenFlow_div');
+
     if (names.length === 1) {
       const ch = Number(dims[1]) || 6;
       this.inputChannels = ch;
@@ -213,11 +220,40 @@ export class RifeOnnxEngine {
     } else if (names.length === 2) {
       this.inputSchema = 'pair';
     } else {
-      this.inputSchema = 'pair_t';
-      const tMeta = metaMap[names[2]] || {};
+      this.inputSchema = this.needsBackwarpGrid ? 'pair_t_grid' : 'pair_t';
+      const tMeta = getMeta(2);
       const tDims = tMeta.dimensions || tMeta.shape || [];
       this.timestepRank = tDims.length || 1;
+      if (this.timestepRank === 4) {
+        const d2 = Number(tDims[2]);
+        const d3 = Number(tDims[3]);
+        this.timestepShapeMode = d2 === 1 && d3 === 1 ? 'scalar4' : 'spatial4';
+      } else {
+        this.timestepShapeMode = 'scalar1';
+      }
     }
+  }
+
+  _getBackwarpGrid(w, h) {
+    if (this._cachedGrid && this._cachedGridW === w && this._cachedGridH === h) {
+      return this._cachedGrid;
+    }
+    const plane = w * h;
+    const grid = new Float32Array(2 * plane);
+    const invW = w > 1 ? 2 / (w - 1) : 0;
+    const invH = h > 1 ? 2 / (h - 1) : 0;
+    for (let y = 0; y < h; y++) {
+      const gy = y * invH - 1;
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        grid[row + x] = x * invW - 1;
+        grid[plane + row + x] = gy;
+      }
+    }
+    this._cachedGrid = grid;
+    this._cachedGridW = w;
+    this._cachedGridH = h;
+    return grid;
   }
 
   _makeTensor(f32Arr, dims) {
@@ -236,45 +272,65 @@ export class RifeOnnxEngine {
     return this._inCtx.getImageData(0, 0, w, h).data;
   }
 
+  _getOutCanvasForSlot(slotKey, w, h) {
+    if (!this._outPool) this._outPool = new Map();
+    let entry = this._outPool.get(slotKey);
+    if (!entry) {
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      entry = { canvas, ctx };
+      this._outPool.set(slotKey, entry);
+    }
+    if (entry.canvas.width !== w || entry.canvas.height !== h) {
+      entry.canvas.width = w;
+      entry.canvas.height = h;
+    }
+    return entry;
+  }
+
   /**
-   * Run RIFE neural interpolation on the latest captured source frame pair.
-   * Returns `this._outCanvas` when complete, or `null` if busy/unready.
+   * Run RIFE neural interpolation on an explicit `(prevSource, currSource)` frame pair at `alpha`.
+   * Disposes all WebGPU/WASM input & output tensors to guarantee zero VRAM leaks.
    */
-  async interpolateLatest(alpha = 0.5) {
-    if (!this.session || !this._hasPrevSnap || this.busy) return null;
+  async interpolatePair(prevSource, currSource, alpha = 0.5, slotKey = 'default') {
+    if (!this.session || !prevSource || !currSource || this.busy) return null;
     this.busy = true;
     const t0 = performance.now();
+    const feeds = {};
+    let results = null;
 
     try {
-      const srcW = this._snapCurr.width;
-      const srcH = this._snapCurr.height;
+      const srcW = currSource.videoWidth || currSource.width;
+      const srcH = currSource.videoHeight || currSource.height;
+      if (!srcW || !srcH) return null;
+
       const scale = Math.min(1, this.maxHeight / Math.max(1, srcH));
-      const w = Math.max(64, Math.round(srcW * scale));
-      const h = Math.max(64, Math.round(srcH * scale));
+      const w = Math.max(64, Math.round((srcW * scale) / 2) * 2);
+      const h = Math.max(64, Math.round((srcH * scale) / 2) * 2);
       const padW = Math.ceil(w / 64) * 64;
       const padH = Math.ceil(h / 64) * 64;
       const planeSize = padW * padH;
 
-      const d0 = this._extractRgba(this._snapPrev, w, h);
-      const d1 = this._extractRgba(this._snapCurr, w, h);
+      const d0 = this._extractRgba(prevSource, w, h);
+      const d1 = this._extractRgba(currSource, w, h);
 
       const fillPlane = (srcRgba, outBuf, chOffset) => {
+        const inv255 = 1 / 255;
         for (let y = 0; y < padH; y++) {
-          const sy = Math.min(y, h - 1);
+          const sy = y < h ? y : h - 1;
           const rowOut = y * padW;
           const rowIn = sy * w;
           for (let x = 0; x < padW; x++) {
-            const sx = Math.min(x, w - 1);
+            const sx = x < w ? x : w - 1;
             const idxIn = (rowIn + sx) * 4;
             const idxOut = rowOut + x;
-            outBuf[chOffset * planeSize + idxOut] = srcRgba[idxIn] / 255;
-            outBuf[(chOffset + 1) * planeSize + idxOut] = srcRgba[idxIn + 1] / 255;
-            outBuf[(chOffset + 2) * planeSize + idxOut] = srcRgba[idxIn + 2] / 255;
+            outBuf[chOffset * planeSize + idxOut] = srcRgba[idxIn] * inv255;
+            outBuf[(chOffset + 1) * planeSize + idxOut] = srcRgba[idxIn + 1] * inv255;
+            outBuf[(chOffset + 2) * planeSize + idxOut] = srcRgba[idxIn + 2] * inv255;
           }
         }
       };
 
-      const feeds = {};
       const names = this.session.inputNames;
       if (this.inputSchema.startsWith('concat')) {
         const ch = this.inputChannels || 6;
@@ -290,8 +346,10 @@ export class RifeOnnxEngine {
         fillPlane(d1, b1, 0);
         feeds[names[0]] = this._makeTensor(b0, [1, 3, padH, padW]);
         feeds[names[1]] = this._makeTensor(b1, [1, 3, padH, padW]);
-        if (this.inputSchema === 'pair_t' && names[2]) {
-          if (this.timestepRank === 4) {
+        if ((this.inputSchema === 'pair_t' || this.inputSchema === 'pair_t_grid') && names[2]) {
+          if (this.timestepShapeMode === 'scalar4') {
+            feeds[names[2]] = this._makeTensor(new Float32Array([alpha]), [1, 1, 1, 1]);
+          } else if (this.timestepShapeMode === 'spatial4') {
             const tp = new Float32Array(planeSize);
             tp.fill(alpha);
             feeds[names[2]] = this._makeTensor(tp, [1, 1, padH, padW]);
@@ -299,41 +357,70 @@ export class RifeOnnxEngine {
             feeds[names[2]] = this._makeTensor(new Float32Array([alpha]), [1]);
           }
         }
+        if (this.needsBackwarpGrid) {
+          if (names.includes('tenFlow_div')) {
+            feeds.tenFlow_div = this._makeTensor(new Float32Array([(padW - 1) / 2, (padH - 1) / 2]), [2]);
+          }
+          if (names.includes('backwarp_tenGrid')) {
+            feeds.backwarp_tenGrid = this._makeTensor(this._getBackwarpGrid(padW, padH), [1, 2, padH, padW]);
+          }
+        }
       }
 
-      const results = await this.session.run(feeds);
+      results = await this.session.run(feeds);
       const outTensor = results[this.session.outputNames[0]];
-      const outData = outTensor.data;
+      const outData = typeof outTensor.getData === 'function' ? await outTensor.getData() : outTensor.data;
       const outIsFp16 = String(outTensor.type || '').includes('float16');
+      const dims = outTensor.dims || [1, 3, padH, padW];
+      const outH = dims[dims.length - 2] || padH;
+      const outW = dims[dims.length - 1] || padW;
+      const outPlane = outH * outW;
+      const cropW = Math.min(w, outW);
+      const cropH = Math.min(h, outH);
 
-      if (this._outCanvas.width !== w || this._outCanvas.height !== h) {
-        this._outCanvas.width = w;
-        this._outCanvas.height = h;
-      }
-      const imgData = this._outCtx.createImageData(w, h);
+      const { canvas, ctx } = this._getOutCanvasForSlot(slotKey, cropW, cropH);
+      const imgData = ctx.createImageData(cropW, cropH);
       const dst = imgData.data;
 
-      for (let y = 0; y < h; y++) {
-        const rOut = y * padW;
-        const rDst = y * w;
-        for (let x = 0; x < w; x++) {
+      for (let y = 0; y < cropH; y++) {
+        const rOut = y * outW;
+        const rDst = y * cropW;
+        for (let x = 0; x < cropW; x++) {
           const i = rOut + x;
           const j = (rDst + x) * 4;
           const r = outIsFp16 ? float16ToFloat32(outData[i]) : outData[i];
-          const g = outIsFp16 ? float16ToFloat32(outData[planeSize + i]) : outData[planeSize + i];
-          const b = outIsFp16 ? float16ToFloat32(outData[2 * planeSize + i]) : outData[2 * planeSize + i];
-          dst[j] = Math.max(0, Math.min(255, Math.round(r * 255)));
-          dst[j + 1] = Math.max(0, Math.min(255, Math.round(g * 255)));
-          dst[j + 2] = Math.max(0, Math.min(255, Math.round(b * 255)));
+          const g = outIsFp16 ? float16ToFloat32(outData[outPlane + i]) : outData[outPlane + i];
+          const b = outIsFp16 ? float16ToFloat32(outData[2 * outPlane + i]) : outData[2 * outPlane + i];
+          dst[j] = r <= 0 ? 0 : r >= 1 ? 255 : (r * 255 + 0.5) | 0;
+          dst[j + 1] = g <= 0 ? 0 : g >= 1 ? 255 : (g * 255 + 0.5) | 0;
+          dst[j + 2] = b <= 0 ? 0 : b >= 1 ? 255 : (b * 255 + 0.5) | 0;
           dst[j + 3] = 255;
         }
       }
-      this._outCtx.putImageData(imgData, 0, 0);
+      ctx.putImageData(imgData, 0, 0);
+      this._outCanvas = canvas;
       this.hasOutputFrame = true;
       this.lastInferMs = performance.now() - t0;
-      return this._outCanvas;
+      return canvas;
     } finally {
+      for (const k of Object.keys(feeds)) {
+        try { feeds[k]?.dispose?.(); } catch {}
+      }
+      if (results) {
+        for (const k of Object.keys(results)) {
+          try { results[k]?.dispose?.(); } catch {}
+        }
+      }
       this.busy = false;
     }
+  }
+
+  /**
+   * Run RIFE neural interpolation on the latest captured source frame pair.
+   * Returns `this._outCanvas` when complete, or `null` if busy/unready.
+   */
+  async interpolateLatest(alpha = 0.5, slotKey = 'default') {
+    if (!this._hasPrevSnap) return null;
+    return this.interpolatePair(this._snapPrev, this._snapCurr, alpha, slotKey);
   }
 }

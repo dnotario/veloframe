@@ -213,19 +213,32 @@ export class UpscalerEngine {
     this.rtTelemetry = this._createRenderTarget(16, 9, false);
     this.texRife = this._createSourceTexture(16, 16);
     this.hasRifeTexture = false;
+    this.rifePairId = -1;
+    this.rifeAlpha = -1;
   }
 
   /**
    * Upload a neural RIFE synthesized canvas to the GPU for split-screen / HUD-locked display.
+   * Tagged with `pairId` and `alpha` so stale frames from earlier source pairs are NEVER shown.
    * @param {HTMLCanvasElement} canvas
+   * @param {number} [pairId]
+   * @param {number} [alpha]
    */
-  uploadRifeFrame(canvas) {
+  uploadRifeFrame(canvas, pairId = this.framePairCount, alpha = 0.5) {
     if (!canvas || !canvas.width || !canvas.height) return;
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.texRife);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
     this.hasRifeTexture = true;
+    this.rifePairId = pairId;
+    this.rifeAlpha = alpha;
+  }
+
+  clearRifeFrame() {
+    this.hasRifeTexture = false;
+    this.rifePairId = -1;
+    this.rifeAlpha = -1;
   }
 
   _destroySizedResources() {
@@ -312,6 +325,7 @@ export class UpscalerEngine {
     this.hasPrevFrame = false;
     this.hasCurrFrame = false;
     this.framePairCount = 0;
+    this.clearRifeFrame();
     this.telemetry.isSceneCut = false;
     this.telemetry.sceneMAD = 0;
     this.telemetry.meanMotionPx = 0;
@@ -421,7 +435,7 @@ export class UpscalerEngine {
    * Push a new unique source frame and compute motion fields, HUD mask, occlusion, & scene-cut state.
    * @param {HTMLCanvasElement | HTMLVideoElement | ImageBitmap} source
    */
-  pushSourceFrame(source) {
+  pushSourceFrame(source, opts = {}) {
     const srcW = source.videoWidth || source.width;
     const srcH = source.videoHeight || source.height;
     if (!srcW || !srcH) return;
@@ -511,8 +525,9 @@ export class UpscalerEngine {
       this._drawFullscreen(this.rtMaskCurr);
     }
 
-    // Skip heavy flow search on hard UI scene cuts
-    if (!this.telemetry.isSceneCut) {
+    // Skip heavy flow search on hard UI scene cuts or when pure RIFE mode needs zero optical flow
+    const skipFlow = Boolean(opts.skipFlow);
+    if (!this.telemetry.isSceneCut && !skipFlow) {
       // Pass 3: Coarse-to-Fine Bidirectional Hierarchical Block Matching
       this._runDirectionalFlow(this.pyrPrev, this.pyrCurr, this.flowFwdLevels, this.params.staticLockStrength);
       this._runDirectionalFlow(this.pyrCurr, this.pyrPrev, this.flowBwdLevels, this.params.staticLockStrength);
@@ -553,30 +568,33 @@ export class UpscalerEngine {
         gl.uniform2f(u.uFlowSize, this.rtFlowFwdFiltered.width, this.rtFlowFwdFiltered.height);
         this._drawFullscreen(this.rtOcclusion);
       }
+      this.flowPairId = this.framePairCount;
+    }
 
-      // Pass 6: Tiny 16x9 Telemetry Summary Readback (HUD %, Mean Motion, Occlusion %)
-      {
-        gl.useProgram(this.progTelemetry.program);
-        const u = this.progTelemetry.uniforms;
-        this._bindTex(0, this.rtFlowFwdFiltered.tex, u.uFlowFwd);
-        this._bindTex(1, this.rtOcclusion.tex, u.uOcclusion);
-        this._bindTex(2, this.rtMaskCurr.tex, u.uStaticMask);
-        this._drawFullscreen(this.rtTelemetry);
+    // Pass 6: Tiny 16x9 Telemetry Summary Readback (HUD %, Mean Motion, Occlusion %)
+    if (!this.telemetry.isSceneCut) {
+      gl.useProgram(this.progTelemetry.program);
+      const u = this.progTelemetry.uniforms;
+      this._bindTex(0, this.rtFlowFwdFiltered.tex, u.uFlowFwd);
+      this._bindTex(1, this.rtOcclusion.tex, u.uOcclusion);
+      this._bindTex(2, this.rtMaskCurr.tex, u.uStaticMask);
+      this._drawFullscreen(this.rtTelemetry);
 
-        gl.readPixels(0, 0, 16, 9, gl.RGBA, gl.UNSIGNED_BYTE, this._statsReadBuf);
-        let sumSpeed = 0;
-        let sumHud = 0;
-        let sumOcc = 0;
-        const total = 16 * 9;
-        for (let i = 0; i < total; i++) {
-          sumSpeed += (this._statsReadBuf[i * 4] / 255) * 64.0;
-          sumHud += this._statsReadBuf[i * 4 + 1] / 255;
-          sumOcc += this._statsReadBuf[i * 4 + 2] / 255;
-        }
+      gl.readPixels(0, 0, 16, 9, gl.RGBA, gl.UNSIGNED_BYTE, this._statsReadBuf);
+      let sumSpeed = 0;
+      let sumHud = 0;
+      let sumOcc = 0;
+      const total = 16 * 9;
+      for (let i = 0; i < total; i++) {
+        sumSpeed += (this._statsReadBuf[i * 4] / 255) * 64.0;
+        sumHud += this._statsReadBuf[i * 4 + 1] / 255;
+        sumOcc += this._statsReadBuf[i * 4 + 2] / 255;
+      }
+      if (!skipFlow) {
         this.telemetry.meanMotionPx = sumSpeed / total;
-        this.telemetry.hudCoveragePct = (sumHud / total) * 100;
         this.telemetry.occlusionPct = (sumOcc / total) * 100;
       }
+      this.telemetry.hudCoveragePct = (sumHud / total) * 100;
     }
 
     this.telemetry.gpuFlowMs = performance.now() - t0;
@@ -606,7 +624,8 @@ export class UpscalerEngine {
     this._bindTex(6, this.rtOcclusion.tex, u.uOcclusion);
     this._bindTex(7, this.rtMaskCurr.tex, u.uStaticMask);
     this._bindTex(8, this.texRife, u.uRifeTex);
-    gl.uniform1i(u.uHasRife, this.hasRifeTexture ? 1 : 0);
+    const rifeSynced = this.hasRifeTexture && this.rifePairId === this.framePairCount;
+    gl.uniform1i(u.uHasRife, rifeSynced ? 1 : 0);
 
     gl.uniform2f(u.uResolution, this.width, this.height);
     gl.uniform1f(u.uAlpha, Math.max(0, Math.min(1, alpha)));

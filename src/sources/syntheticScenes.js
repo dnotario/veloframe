@@ -223,11 +223,11 @@ function drawVectorMap(ctx, x, y, w, h, timeSec, opts = {}) {
 
     const fog = Math.max(0.08, 1 - (z0 - camZ) / 46);
 
-    // Road asphalt surface
+    // Road asphalt surface (0.9px near-edge overlap prevents Canvas2D AA horizontal seams)
     ctx.fillStyle = `rgba(45, 58, 76, ${0.98 * fog + 0.02})`;
     ctx.beginPath();
-    ctx.moveTo(aL0.x, aL0.y);
-    ctx.lineTo(aR0.x, aR0.y);
+    ctx.moveTo(aL0.x, aL0.y + 0.9);
+    ctx.lineTo(aR0.x, aR0.y + 0.9);
     ctx.lineTo(aR1.x, aR1.y);
     ctx.lineTo(aL1.x, aL1.y);
     ctx.closePath();
@@ -270,7 +270,7 @@ function drawVectorMap(ctx, x, y, w, h, timeSec, opts = {}) {
       }
     }
 
-    // Active glowing blue navigation route ribbon (center lane)
+    // Active glowing blue navigation route ribbon (center lane, 0.9px overlap prevents seams)
     const rL0 = project(rx0 - routeHalfW, 0.01, z0);
     const rR0 = project(rx0 + routeHalfW, 0.01, z0);
     const rR1 = project(rx1 + routeHalfW, 0.01, z1);
@@ -278,8 +278,8 @@ function drawVectorMap(ctx, x, y, w, h, timeSec, opts = {}) {
     if (rL0 && rR0 && rR1 && rL1) {
       ctx.fillStyle = `rgba(56, 189, 248, ${0.88 * fog})`;
       ctx.beginPath();
-      ctx.moveTo(rL0.x, rL0.y);
-      ctx.lineTo(rR0.x, rR0.y);
+      ctx.moveTo(rL0.x, rL0.y + 0.9);
+      ctx.lineTo(rR0.x, rR0.y + 0.9);
       ctx.lineTo(rR1.x, rR1.y);
       ctx.lineTo(rL1.x, rL1.y);
       ctx.closePath();

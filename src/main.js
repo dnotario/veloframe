@@ -55,6 +55,12 @@ class VeloFrameApp {
     this.currentAlpha = 0;
     this.manualAlpha = 0;
 
+    // Synchronized multi-phase RIFE frame cache (prevents stale-frame teleporting)
+    this.rifePhaseCache = { pairId: -1, frames: new Map() };
+    this._rifeJobSeq = 0;
+    this._rifeCurrentPairDone = true;
+    this._rifeLoading = false;
+
     // Video / live media tracking
     this.loadedVideoUrl = null;
     this.activeMediaStream = null;
@@ -179,6 +185,7 @@ class VeloFrameApp {
       btnFsExit: document.getElementById('btn-fs-exit'),
 
       // RIFE ONNX WebGPU loader controls
+      btnLoadBuiltinRife: document.getElementById('btn-load-builtin-rife'),
       btnLoadRife: document.getElementById('btn-load-rife'),
       rifeFileInput: document.getElementById('rife-file-input'),
       rifeProviderBadge: document.getElementById('rife-provider-badge'),
@@ -367,6 +374,7 @@ class VeloFrameApp {
         this.rateMode = btn.dataset.rate;
         this.dom.rateBtns.forEach((b) => b.classList.toggle('active', b === btn));
         this._updateBadges();
+        if (this._isRifeActive()) this._scheduleRifeForCurrentPair(true);
       });
     });
 
@@ -381,24 +389,35 @@ class VeloFrameApp {
     // Algorithm selectors & tuning sliders
     this.dom.selectRightMode.addEventListener('change', () => {
       this.engine.params.rightMode = INTERP_MODES[this.dom.selectRightMode.value];
-      if (this.engine.params.rightMode === INTERP_MODES.rife && !this.rife.isReady) {
-        this._showNotice('Tap "Load RIFE .onnx from Downloads" to run neural RIFE (using UI-Aware fallback until loaded).');
+      if (this.engine.params.rightMode === INTERP_MODES.rife) {
+        if (!this.rife.isReady && !this._rifeLoading) {
+          this._handleLoadRifeSource('./models/rife_v425lite.onnx', 'rife_v425lite.onnx');
+        } else if (this.rife.isReady) {
+          this._scheduleRifeForCurrentPair(true);
+        }
       }
       this._updateBadges();
     });
     this.dom.selectLeftMode.addEventListener('change', () => {
       this.engine.params.leftMode = INTERP_MODES[this.dom.selectLeftMode.value];
-      if (this.engine.params.leftMode === INTERP_MODES.rife && !this.rife.isReady) {
-        this._showNotice('Load a RIFE .onnx model to compare RIFE Neural on the left.');
+      if (this.engine.params.leftMode === INTERP_MODES.rife) {
+        if (!this.rife.isReady && !this._rifeLoading) {
+          this._handleLoadRifeSource('./models/rife_v425lite.onnx', 'rife_v425lite.onnx');
+        } else if (this.rife.isReady) {
+          this._scheduleRifeForCurrentPair(true);
+        }
       }
       this._updateBadges();
     });
 
     // RIFE Neural ONNX WebGPU Loader
+    this.dom.btnLoadBuiltinRife?.addEventListener('click', () => {
+      this._handleLoadRifeSource('./models/rife_v425lite.onnx', 'rife_v425lite.onnx');
+    });
     this.dom.btnLoadRife?.addEventListener('click', () => this.dom.rifeFileInput?.click());
     this.dom.rifeFileInput?.addEventListener('change', (e) => {
       const file = e.target.files?.[0];
-      if (file) this._handleLoadRifeFile(file);
+      if (file) this._handleLoadRifeSource(file, file.name);
       e.target.value = '';
     });
     this.dom.rifeHeightBtns.forEach((btn) => {
@@ -406,7 +425,7 @@ class VeloFrameApp {
         const h = parseInt(btn.dataset.rifeHeight, 10);
         this.rife.setMaxHeight(h);
         this.dom.rifeHeightBtns.forEach((b) => b.classList.toggle('active', b === btn));
-        if (this.rife.isReady) this._scheduleRifeInference();
+        if (this.rife.isReady) this._scheduleRifeForCurrentPair(true);
       });
     });
 
@@ -651,21 +670,25 @@ class VeloFrameApp {
     this._syncFullscreenDock();
   }
 
-  async _handleLoadRifeFile(file) {
-    if (!file.name.toLowerCase().endsWith('.onnx')) {
-      this._showNotice('Please select a RIFE .onnx model file (e.g. rife415_lite.onnx).');
+  async _handleLoadRifeSource(source, displayName) {
+    const name = displayName || (source instanceof File ? source.name : 'rife49.onnx');
+    if (source instanceof File && !name.toLowerCase().endsWith('.onnx')) {
+      this._showNotice('Please select a RIFE .onnx model file (e.g. rife49.onnx).');
       return;
     }
+    if (this._rifeLoading) return;
+    this._rifeLoading = true;
+
     const badge = this.dom.rifeProviderBadge;
     const status = this.dom.rifeStatus;
     if (badge) {
       badge.textContent = 'LOADING…';
       badge.className = 'rife-badge mono loading';
     }
-    if (status) status.textContent = `Initializing ${file.name} on ${navigator.gpu ? 'WebGPU' : 'WASM'}…`;
+    if (status) status.textContent = `Initializing ${name} on ${navigator.gpu ? 'WebGPU' : 'WASM'}…`;
 
     try {
-      const info = await this.rife.loadModel(file);
+      const info = await this.rife.loadModel(source);
       if (badge) {
         badge.textContent = `${info.provider} · ${info.dtype}`;
         badge.className = 'rife-badge mono ready';
@@ -682,7 +705,7 @@ class VeloFrameApp {
       } else if (this.videoEl.readyState >= 2) {
         this.rife.pushSourceSnapshot(this.videoEl);
         this.rife.pushSourceSnapshot(this.videoEl);
-        this._scheduleRifeInference();
+        this._scheduleRifeForCurrentPair(true);
       }
       this._updateBadges();
       this._showNotice(`RIFE Neural active on ${info.provider} (${info.modelName})`);
@@ -693,6 +716,8 @@ class VeloFrameApp {
       }
       if (status) status.textContent = err.message || 'Failed to load RIFE .onnx model.';
       this._showNotice(err.message || 'Failed to load RIFE model.');
+    } finally {
+      this._rifeLoading = false;
     }
   }
 
@@ -704,35 +729,127 @@ class VeloFrameApp {
     );
   }
 
+  _getRifePhasesForCurrentRate() {
+    if (this.rife.inputSchema === 'concat6' || this.rife.inputSchema === 'pair') {
+      return [0.5];
+    }
+    const srcFps = this._getEffectiveSourceFps();
+    const mult = this._getTargetMultiplier(srcFps);
+    const steps = Math.max(2, Math.min(4, Math.round(mult)));
+    const phases = [];
+    for (let k = 1; k < steps; k++) {
+      phases.push(k / steps);
+    }
+    return phases;
+  }
+
+  _needsOpticalFlow() {
+    const p = this.engine.params;
+    const flowMode =
+      p.leftMode === INTERP_MODES.uiAware ||
+      p.leftMode === INTERP_MODES.dense ||
+      p.rightMode === INTERP_MODES.uiAware ||
+      p.rightMode === INTERP_MODES.dense;
+    const flowOverlay =
+      p.overlayMode === OVERLAY_MODES.vectors ||
+      p.overlayMode === OVERLAY_MODES.flow ||
+      p.overlayMode === OVERLAY_MODES.occlusion;
+    // Live streams keep optical flow warm as zero-jank fallback if RIFE misses a frame budget
+    return flowMode || flowOverlay || !this._isSynthetic() || !this._isRifeActive();
+  }
+
   _pushSourceFrame(sourceEl) {
-    this.engine.pushSourceFrame(sourceEl);
+    const skipFlow = !this._needsOpticalFlow();
+    this.engine.pushSourceFrame(sourceEl, { skipFlow });
+    this.rifePhaseCache.pairId = this.engine.framePairCount;
+    this.rifePhaseCache.frames.clear();
     if (this.rife.isReady) {
       this.rife.pushSourceSnapshot(sourceEl);
-      if (this._isRifeActive() && !this.engine.telemetry.isSceneCut) {
-        this._scheduleRifeInference();
+      if (this._isRifeActive() && !this.engine.telemetry.isSceneCut && this.engine.framePairCount > 0) {
+        this._scheduleRifeForCurrentPair(false);
+      } else {
+        this._rifeCurrentPairDone = true;
       }
     }
   }
 
-  _scheduleRifeInference() {
-    if (!this.rife.isReady || this.rife.busy) return;
-    const phase = this.rife.inputSchema === 'concat6' || this.rife.inputSchema === 'pair' ? 0.5 : Math.max(0.15, Math.min(0.85, this.currentAlpha || 0.5));
-    this.rife.interpolateLatest(phase).then((outCanvas) => {
-      if (outCanvas) {
-        this.engine.uploadRifeFrame(outCanvas);
+  _scheduleRifeForCurrentPair(forceRecompute = false, explicitPhases = null) {
+    if (!this.rife.isReady || this.engine.framePairCount <= 0) return;
+    const targetPairId = this.engine.framePairCount;
+    if (forceRecompute || this.rifePhaseCache.pairId !== targetPairId) {
+      this.rifePhaseCache.pairId = targetPairId;
+      this.rifePhaseCache.frames.clear();
+      this.engine.clearRifeFrame();
+    }
+
+    const phases = explicitPhases || this._getRifePhasesForCurrentRate();
+    const missing = phases.filter((p) => !this.rifePhaseCache.frames.has(p.toFixed(2)));
+    if (missing.length === 0) {
+      this._rifeCurrentPairDone = true;
+      this._syncRifeTextureForAlpha(this.currentAlpha);
+      return;
+    }
+
+    const jobSeq = ++this._rifeJobSeq;
+    this._rifeCurrentPairDone = false;
+
+    const runQueue = async () => {
+      // Wait briefly if a prior inference is finishing so we don't drop the newest pair
+      while (this.rife.busy) {
+        if (jobSeq !== this._rifeJobSeq || targetPairId !== this.engine.framePairCount) return;
+        await new Promise((r) => setTimeout(r, 8));
+      }
+      for (const p of missing) {
+        if (jobSeq !== this._rifeJobSeq || targetPairId !== this.engine.framePairCount) return;
+        const key = p.toFixed(2);
+        const canvas = await this.rife.interpolateLatest(p, `phase_${key}`);
+        if (!canvas) continue;
+        if (jobSeq !== this._rifeJobSeq || targetPairId !== this.engine.framePairCount) return;
+        this.rifePhaseCache.frames.set(key, { alpha: p, canvas });
         if (this.dom.valRifeMs) {
           this.dom.valRifeMs.textContent = `${this.rife.lastInferMs.toFixed(1)} ms`;
         }
+        this._syncRifeTextureForAlpha(this.currentAlpha);
       }
-    }).catch((err) => {
+      if (jobSeq === this._rifeJobSeq && targetPairId === this.engine.framePairCount) {
+        this._rifeCurrentPairDone = true;
+      }
+    };
+
+    runQueue().catch((err) => {
       if (this.dom.rifeStatus) this.dom.rifeStatus.textContent = `Inference error: ${err.message}`;
+      this._rifeCurrentPairDone = true;
     });
+  }
+
+  _syncRifeTextureForAlpha(alpha) {
+    if (!this._isRifeActive()) return;
+    if (this.rifePhaseCache.pairId !== this.engine.framePairCount || this.rifePhaseCache.frames.size === 0) {
+      return;
+    }
+    let best = null;
+    let bestDist = Infinity;
+    for (const entry of this.rifePhaseCache.frames.values()) {
+      const d = Math.abs(entry.alpha - alpha);
+      if (d < bestDist) {
+        bestDist = d;
+        best = entry;
+      }
+    }
+    if (!best) return;
+    if (
+      this.engine.rifePairId !== this.engine.framePairCount ||
+      Math.abs(this.engine.rifeAlpha - best.alpha) > 0.005
+    ) {
+      this.engine.uploadRifeFrame(best.canvas, this.engine.framePairCount, best.alpha);
+    }
   }
 
   _seedSyntheticPair() {
     const dt = 1 / this.simulatedSourceFps;
-    const frameIdx = Math.floor(this.simTimeSec / dt);
-    this.synth.renderAt(Math.max(0, (frameIdx - 1) * dt));
+    const frameIdx = Math.max(1, Math.floor(this.simTimeSec / dt));
+    this.simTimeSec = frameIdx * dt;
+    this.synth.renderAt((frameIdx - 1) * dt);
     this._pushSourceFrame(this.synth.canvas);
     this.synth.renderAt(frameIdx * dt);
     this._pushSourceFrame(this.synth.canvas);
@@ -885,6 +1002,9 @@ class VeloFrameApp {
     this.manualAlpha = (this.manualAlpha + 0.25) % 1.0001;
     if (this.manualAlpha > 0.99) this.manualAlpha = 0;
     this.currentAlpha = this.manualAlpha;
+    if (this._isRifeActive() && this.currentAlpha > 0.01 && this.currentAlpha < 0.99) {
+      this._scheduleRifeForCurrentPair(false, [this.currentAlpha]);
+    }
   }
 
   _getEffectiveSourceFps() {
@@ -1009,20 +1129,33 @@ class VeloFrameApp {
     // Advance source frame & compute interpolation phase alpha
     if (this._isSynthetic()) {
       if (this.isPlaying) {
-        this.simTimeSec += (dtMs / 1000) * this.playbackSpeed;
         const period = 1 / this.simulatedSourceFps;
-        const idx = Math.floor(this.simTimeSec / period);
+        const nextSimTime = this.simTimeSec + (dtMs / 1000) * this.playbackSpeed;
+        const nextIdx = Math.floor(nextSimTime / period);
 
-        if (idx !== this.lastSynthFrameIdx) {
-          if (idx > this.lastSynthFrameIdx + 1) {
-            this.synth.renderAt((idx - 1) * period);
+        if (nextIdx !== this.lastSynthFrameIdx) {
+          if (this._isRifeActive() && !this._rifeCurrentPairDone) {
+            // Wait cleanly for current pair's RIFE frames to finish (never jump ahead & desync!)
+            this.simTimeSec = (this.lastSynthFrameIdx + 0.99) * period;
+          } else {
+            // Advance cleanly by 1 pair when RIFE is active so every frame pair is consecutive
+            const targetIdx = this._isRifeActive() ? this.lastSynthFrameIdx + 1 : nextIdx;
+            if (targetIdx > this.lastSynthFrameIdx + 1) {
+              this.synth.renderAt((targetIdx - 1) * period);
+              this._pushSourceFrame(this.synth.canvas);
+            }
+            this.synth.renderAt(targetIdx * period);
             this._pushSourceFrame(this.synth.canvas);
+            this.lastSynthFrameIdx = targetIdx;
+            this.simTimeSec = this._isRifeActive() ? targetIdx * period : nextSimTime;
           }
-          this.synth.renderAt(idx * period);
-          this._pushSourceFrame(this.synth.canvas);
-          this.lastSynthFrameIdx = idx;
+        } else if (this._isRifeActive() && !this._rifeCurrentPairDone) {
+          // Hold at raw0 (alpha=0) briefly while current pair's RIFE sub-frames finish so we never flash fallback
+          this.simTimeSec = this.lastSynthFrameIdx * period;
+        } else {
+          this.simTimeSec = nextSimTime;
         }
-        const rawAlpha = (this.simTimeSec / period) - idx;
+        const rawAlpha = Math.max(0, Math.min(0.9999, (this.simTimeSec / period) - this.lastSynthFrameIdx));
         this.currentAlpha = this._quantizeAlpha(rawAlpha, srcFps);
       }
     } else {
@@ -1044,6 +1177,9 @@ class VeloFrameApp {
         this.currentAlpha = this._quantizeAlpha(rawAlpha, srcFps);
       }
     }
+
+    // Bind exact phase-matched RIFE texture for current source pair before GPU synthesis
+    this._syncRifeTextureForAlpha(this.currentAlpha);
 
     // Render interpolated display frame on GPU
     this.engine.renderInterpolatedFrame(this.currentAlpha, { cleanExport: false });
