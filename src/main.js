@@ -24,6 +24,11 @@ function formatSpeed(speed) {
   return `${Number(speed.toFixed(2))}×`;
 }
 
+function formatFps(fps) {
+  if (!Number.isFinite(fps) || fps <= 0) return '0';
+  return fps < 10 ? fps.toFixed(1) : String(Math.round(fps));
+}
+
 function formatTime(sec) {
   if (!Number.isFinite(sec) || sec < 0) return '0:00';
   const m = Math.floor(sec / 60);
@@ -77,11 +82,18 @@ class VeloFrameApp {
     this.lastVideoMediaTime = -1;
     this._rvfcHandle = null;
 
-    // FPS & telemetry smoothing
+    // FPS & telemetry smoothing (true sliding-window actual FPS meters)
     this.lastRafMs = performance.now();
     this.emaFrameMs = 16.6;
     this.emaSourceFps = 20;
-    this.displayFrameTimestamps = [];
+    this._renderFpsTimes = [];
+    this._uniqueFpsTimes = [];
+    this._srcFpsTimes = [];
+    this._lastUniqueKey = '';
+    this.actualRenderFps = 0;
+    this.actualRenderMs = 0;
+    this.actualUniqueFps = 0;
+    this.actualSrcFps = 0;
     this.lastUiUpdateMs = 0;
     this.sceneCutFlashUntilMs = 0;
     this.lastKnownCutCount = 0;
@@ -109,6 +121,10 @@ class VeloFrameApp {
       badgeLeftFps: document.getElementById('badge-left-fps'),
       badgeRightMode: document.getElementById('badge-right-mode'),
       badgeRightFps: document.getElementById('badge-right-fps'),
+      fpsOverlay: document.getElementById('fps-overlay'),
+      fpsOverlayDot: document.getElementById('fps-overlay-dot'),
+      fpsOverlayVal: document.getElementById('fps-overlay-val'),
+      fpsOverlayMs: document.getElementById('fps-overlay-ms'),
       sceneCutToast: document.getElementById('scene-cut-toast'),
 
       btnPlayPause: document.getElementById('btn-play-pause'),
@@ -653,6 +669,7 @@ class VeloFrameApp {
     if (this.sourceKind === 'file') {
       this.videoEl.playbackRate = this.playbackSpeed;
     }
+    this._resetFpsMeters();
     this._syncFullscreenDock();
   }
 
@@ -882,6 +899,9 @@ class VeloFrameApp {
   }
 
   _pushSourceFrame(sourceEl) {
+    if (this.isPlaying) {
+      this._srcFpsTimes.push(performance.now());
+    }
     const skipFlow = !this._needsOpticalFlow();
     if (this.rife.isReady) {
       this.rife.pushSourceSnapshot(sourceEl);
@@ -1102,11 +1122,32 @@ class VeloFrameApp {
 
   _togglePlay() {
     this.isPlaying = !this.isPlaying;
+    if (this.isPlaying) {
+      this._resetFpsMeters();
+      this.lastRafMs = performance.now();
+    }
     if (!this._isSynthetic()) {
       if (this.isPlaying) this.videoEl.play().catch(() => {});
       else this.videoEl.pause();
     }
     this._syncPlayIcon();
+    this._updateBadges();
+  }
+
+  _resetFpsMeters() {
+    this._renderFpsTimes.length = 0;
+    this._uniqueFpsTimes.length = 0;
+    this._srcFpsTimes.length = 0;
+    this._lastUniqueKey = '';
+  }
+
+  _calcWindowFps(arr, nowMs, windowMs = 1000) {
+    const cutoff = nowMs - windowMs;
+    while (arr.length > 2 && arr[0] < cutoff) arr.shift();
+    if (arr.length < 2) return 0;
+    const spanMs = arr[arr.length - 1] - arr[0];
+    if (spanMs < 20) return 0;
+    return ((arr.length - 1) * 1000) / spanMs;
   }
 
   _syncPlayIcon() {
@@ -1173,18 +1214,46 @@ class VeloFrameApp {
   }
 
   _updateBadges() {
-    const srcFps = this._getEffectiveSourceFps();
-    const mult = this._getTargetMultiplier(srcFps);
-    const outFps = Math.round(srcFps * mult);
+    const nominalSrcFps = this._getEffectiveSourceFps();
+    const mult = this._getTargetMultiplier(nominalSrcFps);
+    const targetOutFps = Math.round(nominalSrcFps * mult);
+
+    const measuredSrcFps = this.isPlaying && this.actualSrcFps > 0.05 ? this.actualSrcFps : nominalSrcFps * this.playbackSpeed;
+    const measuredOutFps = this.isPlaying && this.actualUniqueFps > 0.05
+      ? this.actualUniqueFps
+      : (this.isPlaying && this.actualRenderFps > 0.05 ? this.actualRenderFps : targetOutFps);
 
     const leftMode = this.engine.params.leftMode;
     const rightMode = this.engine.params.rightMode;
 
     this.dom.badgeLeftMode.textContent = MODE_LABELS[leftMode];
     this.dom.badgeRightMode.textContent = MODE_LABELS[rightMode];
-    this.dom.badgeLeftFps.textContent = leftMode === INTERP_MODES.original ? `${Math.round(srcFps)} FPS` : `${outFps} FPS`;
-    this.dom.badgeRightFps.textContent = rightMode === INTERP_MODES.original ? `${Math.round(srcFps)} FPS` : `${outFps} FPS`;
-    this.dom.cadenceSummary.textContent = `${mult.toFixed(1)}× · ${outFps} FPS`;
+    this.dom.badgeLeftFps.textContent = leftMode === INTERP_MODES.original
+      ? `${formatFps(measuredSrcFps)} FPS`
+      : `${formatFps(measuredOutFps)} FPS`;
+    this.dom.badgeRightFps.textContent = rightMode === INTERP_MODES.original
+      ? `${formatFps(measuredSrcFps)} FPS`
+      : `${formatFps(measuredOutFps)} FPS`;
+    this.dom.cadenceSummary.textContent = `${mult.toFixed(1)}× · ${targetOutFps} FPS`;
+
+    if (this.dom.fpsOverlayVal && this.dom.fpsOverlayMs && this.dom.fpsOverlayDot) {
+      if (!this.isPlaying) {
+        this.dom.fpsOverlayVal.textContent = 'PAUSED';
+        this.dom.fpsOverlayMs.textContent = this.actualRenderFps > 0.05
+          ? `last ${this.actualRenderFps.toFixed(1)} FPS`
+          : `target ${targetOutFps} FPS`;
+        this.dom.fpsOverlayDot.className = 'fps-dot';
+      } else if (this.actualRenderFps > 0.05) {
+        this.dom.fpsOverlayVal.textContent = `${this.actualRenderFps.toFixed(1)} FPS`;
+        this.dom.fpsOverlayMs.textContent = `${this.actualRenderMs.toFixed(1)}ms`;
+        const tier = this.actualRenderFps >= 54 ? 'good' : (this.actualRenderFps >= 29 ? 'warn' : 'slow');
+        this.dom.fpsOverlayDot.className = `fps-dot ${tier}`;
+      } else {
+        this.dom.fpsOverlayVal.textContent = '-- FPS';
+        this.dom.fpsOverlayMs.textContent = '--ms';
+        this.dom.fpsOverlayDot.className = 'fps-dot';
+      }
+    }
   }
 
   _toggleRecording() {
@@ -1260,9 +1329,10 @@ class VeloFrameApp {
     requestAnimationFrame((t) => this._loop(t));
     if (this.exporter.isBatchExporting) return;
 
-    const dtMs = Math.min(100, Math.max(1, nowMs - this.lastRafMs));
+    const rawDtMs = nowMs - this.lastRafMs;
+    const dtMs = Math.min(100, Math.max(1, rawDtMs));
     this.lastRafMs = nowMs;
-    this.emaFrameMs = this.emaFrameMs * 0.9 + dtMs * 0.1;
+    this.emaFrameMs = this.emaFrameMs * 0.9 + Math.min(500, Math.max(1, rawDtMs)) * 0.1;
 
     const srcFps = this._getEffectiveSourceFps();
 
@@ -1327,6 +1397,26 @@ class VeloFrameApp {
     if (this.isPlaying || this.exporter.isRecording || renderKey !== this._lastRenderKey) {
       this.engine.renderInterpolatedFrame(this.currentAlpha, { cleanExport: false });
       this._lastRenderKey = renderKey;
+      if (this.isPlaying) {
+        if (rawDtMs >= 5000) {
+          this._resetFpsMeters();
+        }
+        this._renderFpsTimes.push(nowMs);
+        const uniqueKey = `${this.engine.framePairCount}|${this.currentAlpha.toFixed(4)}`;
+        if (uniqueKey !== this._lastUniqueKey) {
+          this._uniqueFpsTimes.push(nowMs);
+          this._lastUniqueKey = uniqueKey;
+        }
+        const rFps = this._calcWindowFps(this._renderFpsTimes, nowMs);
+        if (rFps > 0) {
+          this.actualRenderFps = rFps;
+          this.actualRenderMs = 1000 / rFps;
+        }
+        const uFps = this._calcWindowFps(this._uniqueFpsTimes, nowMs);
+        if (uFps > 0) this.actualUniqueFps = uFps;
+        const sFps = this._calcWindowFps(this._srcFpsTimes, nowMs);
+        if (sFps > 0) this.actualSrcFps = sFps;
+      }
     }
 
     // Capture frame if live recording is active
@@ -1345,7 +1435,7 @@ class VeloFrameApp {
       this.sceneCutFlashUntilMs = nowMs + 950;
     }
 
-    this.sparkline.push(dtMs, tel.gpuSynthMs + (tel.isSceneCut ? 0 : tel.gpuFlowMs * 0.15), tel.isSceneCut);
+    this.sparkline.push(Math.min(100, Math.max(1, rawDtMs)), tel.gpuSynthMs + (tel.isSceneCut ? 0 : tel.gpuFlowMs * 0.15), tel.isSceneCut);
 
     // Update DOM telemetry at ~15Hz to keep main thread zero-jank
     if (nowMs - this.lastUiUpdateMs > 65) {
@@ -1357,14 +1447,23 @@ class VeloFrameApp {
 
   _updateTelemetryDom(nowMs, srcFps) {
     const tel = this.engine.telemetry;
-    const mult = this._getTargetMultiplier(srcFps);
-    const outFps = Math.round(srcFps * mult);
+    const targetMult = this._getTargetMultiplier(srcFps);
+    const targetOutFps = Math.round(srcFps * targetMult);
 
-    this.dom.telSrcFps.textContent = String(Math.round(srcFps));
-    this.dom.telOutFps.textContent = String(outFps);
-    this.dom.telMult.textContent = `${mult.toFixed(1)}×`;
+    const dispSrcFps = this.isPlaying && this.actualSrcFps > 0.05 ? this.actualSrcFps : srcFps * this.playbackSpeed;
+    const dispOutFps = this.isPlaying && this.actualRenderFps > 0.05 ? this.actualRenderFps : targetOutFps;
+    const dispMult = dispSrcFps > 0.05 ? dispOutFps / dispSrcFps : targetMult;
+
+    this.dom.telSrcFps.textContent = formatFps(dispSrcFps);
+    this.dom.telOutFps.textContent = this.isPlaying && this.actualRenderFps > 0.05
+      ? this.actualRenderFps.toFixed(1)
+      : String(targetOutFps);
+    this.dom.telMult.textContent = `${dispMult.toFixed(1)}×`;
     if (this.dom.fsFpsReadout) {
-      this.dom.fsFpsReadout.textContent = `${Math.round(srcFps)} → ${outFps} FPS`;
+      const outStr = this.isPlaying && this.actualRenderFps > 0.05
+        ? this.actualRenderFps.toFixed(1)
+        : String(targetOutFps);
+      this.dom.fsFpsReadout.textContent = `${formatFps(dispSrcFps)} → ${outStr} FPS`;
     }
     this.dom.telFlowMs.textContent = tel.gpuFlowMs.toFixed(1);
     this.dom.telSynthMs.textContent = tel.gpuSynthMs.toFixed(2);

@@ -72,6 +72,14 @@
               <span id="badge-right-fps" class="mono">60 FPS</span>
             </div>
 
+            <!-- Live Actual Measured FPS On-Screen Counter -->
+            <div id="fps-overlay" class="fps-overlay mono" aria-live="off" title="Actual measured render FPS and frame interval">
+              <span id="fps-overlay-dot" class="fps-dot" aria-hidden="true"></span>
+              <span id="fps-overlay-val">-- FPS</span>
+              <span class="badge-sep">·</span>
+              <span id="fps-overlay-ms" class="fps-overlay-sub">--ms</span>
+            </div>
+
             <!-- Scene Cut Flash Indicator -->
             <div id="scene-cut-toast" class="scene-cut-toast" aria-live="polite">
               SCENE CUT · CLEAN SNAP
