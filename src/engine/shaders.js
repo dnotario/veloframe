@@ -803,11 +803,11 @@ vec3 synthNeuralFlow(vec2 uv, float alpha) {
   if (alpha <= 0.01) return raw0;
   if (alpha >= 0.99) return raw1;
 
-  // 1. Read native-pixel-scaled RIFE neural bidirectional flow & occlusion mask
+  // 1. Read native-pixel-scaled single-pass neural velocity & occlusion mask (1 pass powers 2x/3x/4x/120fps!)
   vec4 nf = texture(uNeuralFlow, uv);
-  vec2 bestD0 = nf.xy;
-  vec2 bestD1 = nf.zw;
-  vec2 rifeV = bestD1 - bestD0;
+  vec2 rifeV = nf.zw - nf.xy;
+  vec2 bestD0 = -alpha * rifeV;
+  vec2 bestD1 = (1.0 - alpha) * rifeV;
   float rifeMag = length(rifeV);
   float M = clamp(texture(uNeuralMask, uv).r, 0.0, 1.0);
   float staticEdge = texture(uStaticMask, uv).r * uStaticLockStrength;

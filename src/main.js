@@ -45,7 +45,7 @@ class VeloFrameApp {
 
     // Playback & timing state
     this.sourceKind = 'carplay-nav'; // 'carplay-nav' | 'android-auto' | 'ui-stress' | 'file' | 'screen' | 'camera'
-    this.isPlaying = true;
+    this.isPlaying = !new URLSearchParams(window.location.search).has('paused');
     this.playbackSpeed = 1.0;
     this.rateMode = '3x'; // '2x' | '3x' | '4x' | '60fps' | '120fps'
     this.simulatedSourceFps = 20;
@@ -391,7 +391,7 @@ class VeloFrameApp {
       this.engine.params.rightMode = INTERP_MODES[this.dom.selectRightMode.value];
       if (this.engine.params.rightMode === INTERP_MODES.rife) {
         if (!this.rife.isReady && !this._rifeLoading) {
-          this._handleLoadRifeSource('./models/veloframe_flow_v425_fp16w.onnx', 'veloframe_flow_v425_fp16w.onnx');
+          this._handleLoadRifeSource('./models/veloflow_turbo_b3_448x256_fp16.onnx', 'veloflow_turbo_b3_448x256_fp16.onnx');
         } else if (this.rife.isReady) {
           this._scheduleRifeForCurrentPair(true);
         }
@@ -402,7 +402,7 @@ class VeloFrameApp {
       this.engine.params.leftMode = INTERP_MODES[this.dom.selectLeftMode.value];
       if (this.engine.params.leftMode === INTERP_MODES.rife) {
         if (!this.rife.isReady && !this._rifeLoading) {
-          this._handleLoadRifeSource('./models/veloframe_flow_v425_fp16w.onnx', 'veloframe_flow_v425_fp16w.onnx');
+          this._handleLoadRifeSource('./models/veloflow_turbo_b3_448x256_fp16.onnx', 'veloflow_turbo_b3_448x256_fp16.onnx');
         } else if (this.rife.isReady) {
           this._scheduleRifeForCurrentPair(true);
         }
@@ -412,7 +412,7 @@ class VeloFrameApp {
 
     // RIFE Neural ONNX WebGPU Loader
     this.dom.btnLoadBuiltinRife?.addEventListener('click', () => {
-      this._handleLoadRifeSource('./models/veloframe_flow_v425_fp16w.onnx', 'veloframe_flow_v425_fp16w.onnx');
+      this._handleLoadRifeSource('./models/veloflow_turbo_b3_448x256_fp16.onnx', 'veloflow_turbo_b3_448x256_fp16.onnx');
     });
     this.dom.btnLoadRife?.addEventListener('click', () => this.dom.rifeFileInput?.click());
     this.dom.rifeFileInput?.addEventListener('change', (e) => {
@@ -694,7 +694,8 @@ class VeloFrameApp {
         badge.className = 'rife-badge mono ready';
       }
       if (status) {
-        status.textContent = `Loaded ${info.modelName} (${info.schema}, ${info.dtype} on ${info.provider}).`;
+        const resTag = info.fixedSize ? `${info.fixedSize} ` : '';
+        status.textContent = `Loaded ${info.modelName} (${resTag}${info.dtype} on ${info.provider}).`;
       }
       // Automatically activate RIFE Neural on Right output and seed current frames!
       this.engine.params.rightMode = INTERP_MODES.rife;
@@ -708,7 +709,7 @@ class VeloFrameApp {
         this._scheduleRifeForCurrentPair(true);
       }
       this._updateBadges();
-      this._showNotice(`RIFE Neural active on ${info.provider} (${info.modelName})`);
+      this._showNotice(`VeloFlow Turbo active on ${info.provider} (${info.dtype})`);
     } catch (err) {
       if (badge) {
         badge.textContent = 'ERROR';
@@ -730,7 +731,8 @@ class VeloFrameApp {
   }
 
   _getRifePhasesForCurrentRate() {
-    if (this.rife.inputSchema === 'concat6' || this.rife.inputSchema === 'pair') {
+    // Neural-Flow models compute velocity v ONCE at t=0.5; GPU shader scales smoothly to ANY alpha (2x/3x/4x/120fps)!
+    if (this.rife.isNeuralFlowModel || this.rife.inputSchema === 'concat6' || this.rife.inputSchema === 'pair') {
       return [0.5];
     }
     const srcFps = this._getEffectiveSourceFps();
@@ -1007,7 +1009,8 @@ class VeloFrameApp {
     if (this.manualAlpha > 0.99) this.manualAlpha = 0;
     this.currentAlpha = this.manualAlpha;
     if (this._isRifeActive() && this.currentAlpha > 0.01 && this.currentAlpha < 0.99) {
-      this._scheduleRifeForCurrentPair(false, [this.currentAlpha]);
+      const targetPhase = this.rife.isNeuralFlowModel ? [0.5] : [this.currentAlpha];
+      this._scheduleRifeForCurrentPair(false, targetPhase);
     }
   }
 
