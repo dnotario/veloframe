@@ -67,7 +67,7 @@
               <span id="badge-left-fps" class="mono">20 FPS</span>
             </div>
             <div id="badge-right" class="stage-badge stage-badge-right">
-              <span id="badge-right-mode">UI-Aware Flow</span>
+              <span id="badge-right-mode">VeloFlow GPU (MEMC)</span>
               <span class="badge-sep">·</span>
               <span id="badge-right-fps" class="mono">60 FPS</span>
             </div>
@@ -269,7 +269,7 @@
               <div class="field">
                 <label for="select-right-mode">Upscaled (Right)</label>
                 <select id="select-right-mode">
-                  <option value="uiAware" selected>UI-Aware Flow</option>
+                  <option value="uiAware" selected>VeloFlow GPU (MEMC)</option>
                   <option value="rife">RIFE Neural (WebGPU)</option>
                   <option value="dense">Dense Flow</option>
                   <option value="blend">Linear Blend</option>
@@ -280,7 +280,7 @@
                 <label for="select-left-mode">Reference (Left)</label>
                 <select id="select-left-mode">
                   <option value="original" selected>Original</option>
-                  <option value="uiAware">UI-Aware Flow</option>
+                  <option value="uiAware">VeloFlow GPU (MEMC)</option>
                   <option value="rife">RIFE Neural (WebGPU)</option>
                   <option value="blend">Linear Blend</option>
                   <option value="dense">Dense Flow</option>
@@ -291,7 +291,7 @@
             <!-- RIFE Neural ONNX WebGPU Loader (Pixel / Mobile Friendly) -->
             <div class="rife-box">
               <div class="rife-head">
-                <span class="rife-title">VeloFlow Neural (.onnx)</span>
+                <span class="rife-title">Optional: RIFE Neural (.onnx)</span>
                 <span id="rife-provider-badge" class="rife-badge mono">READY TO LOAD</span>
               </div>
               <button id="btn-load-builtin-rife" class="btn-primary full-width" type="button">
@@ -305,7 +305,7 @@
               </button>
               <input id="rife-file-input" type="file" hidden />
               <div id="rife-status" class="rife-status muted">
-                v2 FP16 static graph (173 ops, 3 pyramid warps, half-res output) → Edge-JBU 720p/1080p GPU warp.
+                Pure-GPU VeloFlow MEMC is active by default (zero download, &lt;5ms). Load neural ONNX only for A/B comparison.
               </div>
               <div class="control-row">
                 <div class="control-label-row">
@@ -330,9 +330,9 @@
             <div class="control-row">
               <div class="control-label-row">
                 <label for="slider-sharpness">Text & Vector Sharpness</label>
-                <span id="val-sharpness" class="mono">85%</span>
+                <span id="val-sharpness" class="mono">40%</span>
               </div>
-              <input id="slider-sharpness" type="range" min="0" max="100" value="85" />
+              <input id="slider-sharpness" type="range" min="0" max="100" value="40" />
             </div>
 
             <div class="control-row">

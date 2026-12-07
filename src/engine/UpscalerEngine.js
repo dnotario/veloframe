@@ -4,10 +4,14 @@ import {
   STATIC_MASK_FRAG,
   SCENE_DIFF_FRAG,
   makeFlowSearchFrag,
+  makeFlowPropFrag,
   makeFlowFilterFrag,
   makeOcclusionFrag,
+  makeSplatMidVert,
+  makeSplatMidFrag,
+  makeSplatHfillFrag,
   makeTelemetryGridFrag,
-  NEURAL_TILE_REDUCE_FRAG,
+  makeTileReduceFrag,
   NEURAL_TILE_REFINE_FRAG,
   makeSynthesizeFrag,
 } from './shaders.js';
@@ -60,6 +64,10 @@ export class UpscalerEngine {
     this.hasPrevFrame = false;
     this.hasCurrFrame = false;
     this.framePairCount = 0;
+    this.flowPairId = -1;
+    this._splatPairId = -1;
+    this._splatAlphaKey = -1;
+    this.hasMidFlow = false;
 
     // Telemetry state
     this.telemetry = {
@@ -81,7 +89,7 @@ export class UpscalerEngine {
       staticThresh: 0.018,
       staticLockStrength: 1.0,
       sceneCutThreshold: 0.145,
-      sharpness: 0.85,
+      sharpness: 0.40,
       searchRadius: 2,
       leftMode: INTERP_MODES.original,
       rightMode: INTERP_MODES.uiAware,
@@ -146,9 +154,9 @@ export class UpscalerEngine {
     return shader;
   }
 
-  _createProgram(fragSource) {
+  _createProgram(fragSource, vertSource = FULLSCREEN_VERT) {
     const gl = this.gl;
-    const vs = this._compileShader(gl.VERTEX_SHADER, FULLSCREEN_VERT);
+    const vs = this._compileShader(gl.VERTEX_SHADER, vertSource);
     const fs = this._compileShader(gl.FRAGMENT_SHADER, fragSource);
     const prog = gl.createProgram();
     gl.attachShader(prog, vs);
@@ -177,15 +185,21 @@ export class UpscalerEngine {
     this.progStaticMask = this._createProgram(STATIC_MASK_FRAG);
     this.progSceneDiff = this._createProgram(SCENE_DIFF_FRAG);
     this.progFlowSearch = this._createProgram(makeFlowSearchFrag(this.useFloatFlow));
+    this.progFlowProp = this._createProgram(makeFlowPropFrag(this.useFloatFlow));
     this.progFlowFilter = this._createProgram(makeFlowFilterFrag(this.useFloatFlow));
     this.progOcclusion = this._createProgram(makeOcclusionFrag(this.useFloatFlow));
+    this.progSplatMid = this._createProgram(
+      makeSplatMidFrag(this.useFloatFlow),
+      makeSplatMidVert(this.useFloatFlow)
+    );
+    this.progSplatHfill = this._createProgram(makeSplatHfillFrag(this.useFloatFlow));
     this.progTelemetry = this._createProgram(makeTelemetryGridFrag(this.useFloatFlow));
-    this.progTileReduce = this._createProgram(NEURAL_TILE_REDUCE_FRAG);
+    this.progTileReduce = this._createProgram(makeTileReduceFrag(this.useFloatFlow));
     this.progTileRefine = this._createProgram(NEURAL_TILE_REFINE_FRAG);
     this.progSynthesize = this._createProgram(makeSynthesizeFrag(this.useFloatFlow));
   }
 
-  _createRenderTarget(w, h, isFloat = false, nearest = false) {
+  _createRenderTarget(w, h, isFloat = false, nearest = false, withDepth = false) {
     const gl = this.gl;
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -201,14 +215,25 @@ export class UpscalerEngine {
     const fbo = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+
+    let depthRb = null;
+    if (withDepth) {
+      depthRb = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, depthRb);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, w, h);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depthRb);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    }
+
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
-    return { tex, fbo, width: w, height: h };
+    return { tex, fbo, depthRb, width: w, height: h };
   }
 
   _destroyRenderTarget(rt) {
     if (!rt) return;
     const gl = this.gl;
+    if (rt.depthRb) gl.deleteRenderbuffer(rt.depthRb);
     if (rt.fbo) gl.deleteFramebuffer(rt.fbo);
     if (rt.tex) gl.deleteTexture(rt.tex);
   }
@@ -307,11 +332,12 @@ export class UpscalerEngine {
 
     // Pass 1: Reduce neural flow over each 24x24 tile to robust 9-tap vector median
     gl.useProgram(this.progTileReduce.program);
-    this._bindTex(0, this.texNeuralFlow, this.progTileReduce.uniforms.uNeuralFlow);
+    this._bindTex(0, this.texNeuralFlow, this.progTileReduce.uniforms.uFlowSrc);
     gl.uniform2f(this.progTileReduce.uniforms.uTileUvSize, tileUvX, tileUvY);
+    gl.uniform1i(this.progTileReduce.uniforms.uInputMode, 0);
     this._drawFullscreen(this.rtTileFlowA);
 
-    // Pass 2 & 3: 2-pass neighbor tile propagation (jumps cleanly over static HUD overlays)
+    // Pass 2 & 3: Neighbor tile propagation (stride 2 jumps static HUD overlays, stride 1 refines)
     gl.useProgram(this.progTileRefine.program);
     const ur = this.progTileRefine.uniforms;
     this._bindTex(1, this.texPrev, ur.uPrev);
@@ -321,14 +347,17 @@ export class UpscalerEngine {
     gl.uniform1f(ur.uAlpha, alpha);
 
     gl.uniform1i(ur.uPass, 0);
+    gl.uniform1f(ur.uStride, 2.0);
     this._bindTex(0, this.rtTileFlowA.tex, ur.uTileFlow);
     this._drawFullscreen(this.rtTileFlowB);
 
+    gl.uniform1f(ur.uStride, 1.0);
     this._bindTex(0, this.rtTileFlowB.tex, ur.uTileFlow);
     this._drawFullscreen(this.rtTileFlowA);
 
     // Pass 4: Coarse-to-fine velocity diamond snap (+-4, 2, 1, 0.5, 0.25 full-res px)
     gl.uniform1i(ur.uPass, 1);
+    gl.uniform1f(ur.uStride, 1.0);
     this._bindTex(0, this.rtTileFlowA.tex, ur.uTileFlow);
     this._drawFullscreen(this.rtTileFlowB);
 
@@ -355,6 +384,7 @@ export class UpscalerEngine {
       this.pyrCurr,
       this.flowFwdLevels,
       this.flowBwdLevels,
+      this.flowScratchLevels,
     ];
     for (const grp of groups) {
       if (grp) grp.forEach((rt) => this._destroyRenderTarget(rt));
@@ -367,8 +397,19 @@ export class UpscalerEngine {
     this._destroyRenderTarget(this.rtFlowDenseFwd);
     this._destroyRenderTarget(this.rtFlowDenseBwd);
     this._destroyRenderTarget(this.rtOcclusion);
+    this._destroyRenderTarget(this.rtMidSplat);
+    this._destroyRenderTarget(this.rtMidTemp);
+    this._destroyRenderTarget(this.rtMidFlow);
+    this._destroyRenderTarget(this.rtQFlowFwdFiltered);
+    this._destroyRenderTarget(this.rtQFlowBwdFiltered);
+    this._destroyRenderTarget(this.rtQOcclusion);
+    this._destroyRenderTarget(this.rtQMidSplat);
+    this._destroyRenderTarget(this.rtQMidTemp);
+    this._destroyRenderTarget(this.rtQMidFlow);
     this._destroyRenderTarget(this.rtTileFlowA);
     this._destroyRenderTarget(this.rtTileFlowB);
+    this._destroyRenderTarget(this.rtMemcTileA);
+    this._destroyRenderTarget(this.rtMemcTileB);
   }
 
   _createSourceTexture(w, h) {
@@ -412,24 +453,39 @@ export class UpscalerEngine {
 
     this.flowFwdLevels = this.pyrDims.map(([lw, lh]) => this._createRenderTarget(lw, lh, true));
     this.flowBwdLevels = this.pyrDims.map(([lw, lh]) => this._createRenderTarget(lw, lh, true));
+    this.flowScratchLevels = this.pyrDims.map(([lw, lh]) => this._createRenderTarget(lw, lh, true));
 
-    const [f1w, f1h] = this.pyrDims[0]; // 1/2 resolution for refined flow & occlusion
+    const [f1w, f1h] = this.pyrDims[0]; // 1/2 resolution (Balanced M5 / Wide M0)
     this.rtFlowFwdFiltered = this._createRenderTarget(f1w, f1h, true);
     this.rtFlowBwdFiltered = this._createRenderTarget(f1w, f1h, true);
     this.rtFlowDenseFwd = this._createRenderTarget(f1w, f1h, true);
     this.rtFlowDenseBwd = this._createRenderTarget(f1w, f1h, true);
     this.rtOcclusion = this._createRenderTarget(f1w, f1h, false);
+    this.rtMidSplat = this._createRenderTarget(f1w, f1h, true, false, true);
+    this.rtMidTemp = this._createRenderTarget(f1w, f1h, true);
+    this.rtMidFlow = this._createRenderTarget(f1w, f1h, true);
 
-    // 24px Tile-Coherent Neural-Flow ping-pong FBOs (~53x30 at 720p, NEAREST for crisp tile boundaries)
+    const [qW, qH] = this.pyrDims[1]; // 1/4 resolution (Fast M3 = 18x fewer fetches -> ~1.5ms Pixel!)
+    this.rtQFlowFwdFiltered = this._createRenderTarget(qW, qH, true);
+    this.rtQFlowBwdFiltered = this._createRenderTarget(qW, qH, true);
+    this.rtQOcclusion = this._createRenderTarget(qW, qH, false);
+    this.rtQMidSplat = this._createRenderTarget(qW, qH, true, false, true);
+    this.rtQMidTemp = this._createRenderTarget(qW, qH, true);
+    this.rtQMidFlow = this._createRenderTarget(qW, qH, true);
+
+    // 24px Tile-Coherent Rigid-Block ping-pong FBOs (~53x30 at 720p, NEAREST for crisp tile boundaries)
     const tileW = Math.max(8, Math.round(w / 24));
     const tileH = Math.max(6, Math.round(h / 24));
     this.rtTileFlowA = this._createRenderTarget(tileW, tileH, true, true);
     this.rtTileFlowB = this._createRenderTarget(tileW, tileH, true, true);
+    this.rtMemcTileA = this._createRenderTarget(tileW, tileH, true, true);
+    this.rtMemcTileB = this._createRenderTarget(tileW, tileH, true, true);
 
     // Full-res static HUD mask ping-pong buffers
     this.rtMaskPrev = this._createRenderTarget(w, h, false);
     this.rtMaskCurr = this._createRenderTarget(w, h, false);
 
+    this.activeFlowScale = 2.0;
     this.resetTemporalState();
   }
 
@@ -437,6 +493,10 @@ export class UpscalerEngine {
     this.hasPrevFrame = false;
     this.hasCurrFrame = false;
     this.framePairCount = 0;
+    this.flowPairId = -1;
+    this._splatPairId = -1;
+    this._splatAlphaKey = -1;
+    this.hasMidFlow = false;
     this.clearRifeFrame();
     this.telemetry.isSceneCut = false;
     this.telemetry.sceneMAD = 0;
@@ -445,7 +505,7 @@ export class UpscalerEngine {
     this.telemetry.occlusionPct = 0;
 
     const gl = this.gl;
-    for (const rt of [this.rtMaskPrev, this.rtMaskCurr, this.rtOcclusion]) {
+    for (const rt of [this.rtMaskPrev, this.rtMaskCurr, this.rtOcclusion, this.rtQOcclusion, this.rtMidFlow, this.rtQMidFlow]) {
       if (!rt) continue;
       gl.bindFramebuffer(gl.FRAMEBUFFER, rt.fbo);
       gl.viewport(0, 0, rt.width, rt.height);
@@ -495,40 +555,7 @@ export class UpscalerEngine {
     }
   }
 
-  _runDirectionalFlow(pyrA, pyrB, flowLevels, staticLockStrength) {
-    const gl = this.gl;
-    gl.useProgram(this.progFlowSearch.program);
-    const u = this.progFlowSearch.uniforms;
-
-    // Coarse-to-fine: Level 3 (1/16) -> Level 2 (1/8) -> Level 1 (1/4) -> Level 0 (1/2)
-    for (let lvl = pyrA.length - 1; lvl >= 0; lvl--) {
-      const srcA = pyrA[lvl];
-      const srcB = pyrB[lvl];
-      const dstFlow = flowLevels[lvl];
-      const hasCoarse = lvl < pyrA.length - 1 ? 1 : 0;
-
-      this._bindTex(0, srcA.tex, u.uSrcA);
-      this._bindTex(1, srcB.tex, u.uSrcB);
-      this._bindTex(2, hasCoarse ? flowLevels[lvl + 1].tex : srcA.tex, u.uCoarseFlow);
-      this._bindTex(3, this.rtMaskCurr.tex, u.uStaticMask);
-
-      gl.uniform2f(u.uTexelSize, 1.0 / srcA.width, 1.0 / srcA.height);
-      if (hasCoarse) {
-        const coarse = flowLevels[lvl + 1];
-        gl.uniform2f(u.uCoarseTexelSize, 1.0 / coarse.width, 1.0 / coarse.height);
-      } else {
-        gl.uniform2f(u.uCoarseTexelSize, 1.0 / srcA.width, 1.0 / srcA.height);
-      }
-      gl.uniform1i(u.uHasCoarse, hasCoarse);
-      const radius = lvl === pyrA.length - 1 ? Math.max(3, this.params.searchRadius) : this.params.searchRadius;
-      gl.uniform1i(u.uSearchRadius, radius);
-      gl.uniform1f(u.uStaticLockStrength, staticLockStrength);
-
-      this._drawFullscreen(dstFlow);
-    }
-  }
-
-  _runFlowFilter(inFlowRt, guideRt, outRt, edgeAware, staticLockStrength) {
+  _runFlowFilter(inFlowRt, guideRt, outRt, edgeAware, staticLockStrength, tightBilateral = true) {
     const gl = this.gl;
     gl.useProgram(this.progFlowFilter.program);
     const u = this.progFlowFilter.uniforms;
@@ -538,9 +565,222 @@ export class UpscalerEngine {
     this._bindTex(2, this.rtMaskCurr.tex, u.uStaticMask);
     gl.uniform2f(u.uTexelSize, 1.0 / inFlowRt.width, 1.0 / inFlowRt.height);
     gl.uniform1f(u.uEdgeAware, edgeAware ? 1.0 : 0.0);
+    gl.uniform1i(u.uTightBilateral, tightBilateral ? 1 : 0);
     gl.uniform1f(u.uStaticLockStrength, staticLockStrength);
 
     this._drawFullscreen(outRt);
+  }
+
+  /**
+   * Un-collapsible Asymmetric PatchMatch Coarse-to-Fine Directional Flow (Hoisted-A 9-tap):
+   *  - Fast (sr=1):     stops at lvl 1 (1/4 res, 320x180) — 18x fewer fetches (~1.5ms Pixel, +3.08 VeloScore!)
+   *  - Balanced (sr=2): M5 Lean lvl 0 (640x360) — 4.3x fewer fetches (~3.5-5ms Pixel, +3.82 VeloScore!)
+   *  - Wide (sr=3):     M0 Full 7x7 + 2-pass 8-dir @ all levels (+3.88 Hard-3 / +4.76 All-8 VeloScore!)
+   */
+  _runDirectionalFlow(pyrA, pyrB, flowLevels, outFilteredRt, staticLockStrength, minLvl = 0) {
+    const gl = this.gl;
+    const uSearch = this.progFlowSearch.uniforms;
+    const uProp = this.progFlowProp.uniforms;
+    const sr = this.params.searchRadius;
+
+    let coarseRt = null;
+    let rawFineRt = flowLevels[minLvl];
+
+    for (let lvl = pyrA.length - 1; lvl >= minLvl; lvl--) {
+      const srcA = pyrA[lvl];
+      const srcB = pyrB[lvl];
+      let curRt = flowLevels[lvl];
+      let altRt = this.flowScratchLevels[lvl];
+      const hasCoarse = coarseRt ? 1 : 0;
+      const isFinest = lvl === minLvl;
+      const leanFine = lvl === 0 && sr === 2 ? 1 : 0;
+
+      // Step 1: Coarse-to-fine asymmetric search + parabolic sub-pixel polish
+      gl.useProgram(this.progFlowSearch.program);
+      this._bindTex(0, srcA.tex, uSearch.uSrcA);
+      this._bindTex(1, srcB.tex, uSearch.uSrcB);
+      this._bindTex(2, hasCoarse ? coarseRt.tex : srcA.tex, uSearch.uCoarseFlow);
+      this._bindTex(3, this.rtMaskCurr.tex, uSearch.uStaticMask);
+      gl.uniform2f(uSearch.uTexelSize, 1.0 / srcA.width, 1.0 / srcA.height);
+      if (hasCoarse) {
+        gl.uniform2f(uSearch.uCoarseTexelSize, 1.0 / coarseRt.width, 1.0 / coarseRt.height);
+      } else {
+        gl.uniform2f(uSearch.uCoarseTexelSize, 1.0 / srcA.width, 1.0 / srcA.height);
+      }
+      gl.uniform1i(uSearch.uHasCoarse, hasCoarse);
+      gl.uniform1i(uSearch.uSearchRadius, sr);
+      gl.uniform1i(uSearch.uIsFineLevel, isFinest ? 1 : 0);
+      gl.uniform1i(uSearch.uLeanMode, leanFine);
+      gl.uniform1f(uSearch.uStaticLockStrength, staticLockStrength);
+      this._drawFullscreen(curRt);
+
+      // Step 2: HUD-Guarded PatchMatch spatial propagation
+      const strides = leanFine ? [2.0] : [3.0, 1.0];
+      const numDirs = leanFine ? 4 : 8;
+
+      gl.useProgram(this.progFlowProp.program);
+      this._bindTex(0, srcA.tex, uProp.uSrcA);
+      this._bindTex(1, srcB.tex, uProp.uSrcB);
+      this._bindTex(3, this.rtMaskCurr.tex, uProp.uStaticMask);
+      gl.uniform2f(uProp.uTexelSize, 1.0 / srcA.width, 1.0 / srcA.height);
+      gl.uniform1i(uProp.uNumDirs, numDirs);
+      gl.uniform1f(uProp.uStaticLockStrength, staticLockStrength);
+
+      for (let p = 0; p < strides.length; p++) {
+        this._bindTex(2, curRt.tex, uProp.uFlowIn);
+        gl.uniform1f(uProp.uStride, strides[p]);
+        this._drawFullscreen(altRt);
+        const tmp = curRt;
+        curRt = altRt;
+        altRt = tmp;
+      }
+
+      // Step 3: Per-level outlier suppression (median for coarse, tight bilateral for finest)
+      if (!isFinest) {
+        this._runFlowFilter(curRt, srcA, altRt, true, staticLockStrength, false);
+        coarseRt = altRt;
+      } else {
+        rawFineRt = curRt;
+        this._runFlowFilter(curRt, srcA, outFilteredRt, true, staticLockStrength, true);
+      }
+    }
+
+    return rawFineRt;
+  }
+
+  /**
+   * Hardware Z-Buffered Edge-Prioritized Forward+Backward Midpoint Splat (gl.POINTS)
+   * + 3-Pass Disoccluded Hole-Fill + Stride-2 Vector Median + 24px 5x5 Tile-Coherent Refiner!
+   */
+  _runMidpointSplatAndTiles(alpha) {
+    if (!this.hasCurrFrame || this.telemetry.isSceneCut || this.flowPairId !== this.framePairCount) {
+      return;
+    }
+
+    const isQuarter = this.activeFlowScale > 3.0;
+    const splatAlpha = isQuarter ? 0.5 : Math.max(0.02, Math.min(0.98, alpha));
+    const alphaKey = Math.round(splatAlpha * 200);
+    if (this._splatPairId === this.framePairCount && this._splatAlphaKey === alphaKey && this.hasMidFlow) {
+      return;
+    }
+
+    const gl = this.gl;
+    const rtFwd = isQuarter ? this.rtQFlowFwdFiltered : this.rtFlowFwdFiltered;
+    const rtBwd = isQuarter ? this.rtQFlowBwdFiltered : this.rtFlowBwdFiltered;
+    const rtOcc = isQuarter ? this.rtQOcclusion : this.rtOcclusion;
+    const rtSplat = isQuarter ? this.rtQMidSplat : this.rtMidSplat;
+    const rtTemp = isQuarter ? this.rtQMidTemp : this.rtMidTemp;
+    const rtMidOut = isQuarter ? this.rtQMidFlow : this.rtMidFlow;
+    const pyrIdx = isQuarter ? 1 : 0;
+
+    const fW = rtSplat.width;
+    const fH = rtSplat.height;
+
+    // 1. Hardware Z-Buffered 2x2 Forward + Backward Point Splat (gl.POINTS + DEPTH_TEST)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, rtSplat.fbo);
+    gl.viewport(0, 0, fW, fH);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clearDepth(1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LESS);
+    gl.depthMask(true);
+
+    gl.useProgram(this.progSplatMid.program);
+    const us = this.progSplatMid.uniforms;
+    gl.uniform2i(us.uFlowDim, fW, fH);
+    gl.uniform1f(us.uAlpha, splatAlpha);
+    this._bindTex(1, rtOcc.tex, us.uOcclusion);
+    gl.bindVertexArray(this.vao);
+
+    // Forward splat: I0 -> t = alpha
+    gl.uniform1i(us.uDir, 0);
+    this._bindTex(0, rtFwd.tex, us.uFlow);
+    this._bindTex(2, this.pyrPrev[pyrIdx].tex, us.uGuideImg);
+    gl.drawArrays(gl.POINTS, 0, fW * fH);
+
+    // Backward splat: I1 -> t = alpha
+    gl.uniform1i(us.uDir, 1);
+    this._bindTex(0, rtBwd.tex, us.uFlow);
+    this._bindTex(2, this.pyrCurr[pyrIdx].tex, us.uGuideImg);
+    gl.drawArrays(gl.POINTS, 0, fW * fH);
+
+    gl.disable(gl.DEPTH_TEST);
+
+    // 2. 3-Pass Disoccluded Hole-Fill (smallest-magnitude valid neighbor = true background!)
+    gl.useProgram(this.progSplatHfill.program);
+    const uh = this.progSplatHfill.uniforms;
+    this._bindTex(1, rtFwd.tex, uh.uFlowFwd);
+    this._bindTex(2, rtBwd.tex, uh.uFlowBwd);
+    gl.uniform2f(uh.uTexelSize, 1.0 / fW, 1.0 / fH);
+
+    this._bindTex(0, rtSplat.tex, uh.uSplatIn);
+    gl.uniform1f(uh.uStride, 2.0);
+    gl.uniform1i(uh.uIsLastPass, 0);
+    this._drawFullscreen(rtTemp);
+
+    this._bindTex(0, rtTemp.tex, uh.uSplatIn);
+    gl.uniform1f(uh.uStride, 1.0);
+    gl.uniform1i(uh.uIsLastPass, 0);
+    this._drawFullscreen(rtSplat);
+
+    this._bindTex(0, rtSplat.tex, uh.uSplatIn);
+    gl.uniform1f(uh.uStride, 1.0);
+    gl.uniform1i(uh.uIsLastPass, 1);
+    this._drawFullscreen(rtTemp);
+
+    // 3. Stride-2 3x3 Vector Median (removes single-pixel splat speckles without blurring edges)
+    this._runFlowFilter(
+      rtTemp,
+      this.pyrPrev[pyrIdx],
+      rtMidOut,
+      true,
+      this.params.staticLockStrength,
+      false
+    );
+
+    // 4. 24px Tile-Coherent Rigid-Block Refiner (~53x30 tile FBOs, <0.15ms!)
+    const tileUvX = 1.0 / this.rtMemcTileA.width;
+    const tileUvY = 1.0 / this.rtMemcTileA.height;
+
+    gl.useProgram(this.progTileReduce.program);
+    this._bindTex(0, rtMidOut.tex, this.progTileReduce.uniforms.uFlowSrc);
+    gl.uniform2f(this.progTileReduce.uniforms.uTileUvSize, tileUvX, tileUvY);
+    gl.uniform1i(this.progTileReduce.uniforms.uInputMode, 1);
+    gl.uniform1f(this.progTileReduce.uniforms.uFlowScale, this.activeFlowScale);
+    this._drawFullscreen(this.rtMemcTileA);
+
+    gl.useProgram(this.progTileRefine.program);
+    const ur = this.progTileRefine.uniforms;
+    this._bindTex(1, this.texPrev, ur.uPrev);
+    this._bindTex(2, this.texCurr, ur.uCurr);
+    gl.uniform2f(ur.uResolution, this.width, this.height);
+    gl.uniform2f(ur.uTileUvSize, tileUvX, tileUvY);
+    gl.uniform1f(ur.uAlpha, splatAlpha);
+
+    // 3-pass neighbor propagation: stride 2 (HUD-jump) -> stride 1 -> stride 1
+    gl.uniform1i(ur.uPass, 0);
+    gl.uniform1f(ur.uStride, 2.0);
+    this._bindTex(0, this.rtMemcTileA.tex, ur.uTileFlow);
+    this._drawFullscreen(this.rtMemcTileB);
+
+    gl.uniform1f(ur.uStride, 1.0);
+    this._bindTex(0, this.rtMemcTileB.tex, ur.uTileFlow);
+    this._drawFullscreen(this.rtMemcTileA);
+
+    this._bindTex(0, this.rtMemcTileA.tex, ur.uTileFlow);
+    this._drawFullscreen(this.rtMemcTileB);
+
+    // Coarse-to-fine velocity snap (+-4, 2, 1, 0.5, 0.25 full-res px) -> final result in rtMemcTileA!
+    gl.uniform1i(ur.uPass, 1);
+    gl.uniform1f(ur.uStride, 1.0);
+    this._bindTex(0, this.rtMemcTileB.tex, ur.uTileFlow);
+    this._drawFullscreen(this.rtMemcTileA);
+
+    this._splatPairId = this.framePairCount;
+    this._splatAlphaKey = alphaKey;
+    this.hasMidFlow = true;
   }
 
   /**
@@ -599,6 +839,8 @@ export class UpscalerEngine {
     }
 
     this.framePairCount++;
+    this.hasMidFlow = false;
+    this._splatPairId = -1;
 
     // Pass 1: Coarse Scene-Cut Grid Diff (16x9) — zero GPU stall when VeloFlow supplies CPU diff!
     if (skipFlow && hasCpuSceneDiff) {
@@ -657,26 +899,31 @@ export class UpscalerEngine {
       this._drawFullscreen(this.rtMaskCurr);
     }
 
+    const isQuarter = this.params.searchRadius <= 1;
+    const minLvl = isQuarter ? 1 : 0;
+    this.activeFlowScale = isQuarter ? 4.0 : 2.0;
+    const activeFwdRt = isQuarter ? this.rtQFlowFwdFiltered : this.rtFlowFwdFiltered;
+    const activeBwdRt = isQuarter ? this.rtQFlowBwdFiltered : this.rtFlowBwdFiltered;
+    const activeOccRt = isQuarter ? this.rtQOcclusion : this.rtOcclusion;
+
     // Skip heavy flow search on hard UI scene cuts or when pure RIFE mode needs zero optical flow
     if (!this.telemetry.isSceneCut && !skipFlow) {
-      // Pass 3: Coarse-to-Fine Bidirectional Hierarchical Block Matching
-      this._runDirectionalFlow(this.pyrPrev, this.pyrCurr, this.flowFwdLevels, this.params.staticLockStrength);
-      this._runDirectionalFlow(this.pyrCurr, this.pyrPrev, this.flowBwdLevels, this.params.staticLockStrength);
-
-      // Pass 4: Edge-Aware Joint Bilateral Flow Filter (preserves razor-sharp HUD/panel borders)
-      this._runFlowFilter(
-        this.flowFwdLevels[0],
-        this.pyrPrev[0],
-        this.rtFlowFwdFiltered,
-        true,
-        this.params.staticLockStrength
+      // Pass 3: Asymmetric PatchMatch Bidirectional Flow + HUD-Guarded Propagation + Tight Bilateral Filter
+      const rawFwdRt = this._runDirectionalFlow(
+        this.pyrPrev,
+        this.pyrCurr,
+        this.flowFwdLevels,
+        activeFwdRt,
+        this.params.staticLockStrength,
+        minLvl
       );
-      this._runFlowFilter(
-        this.flowBwdLevels[0],
-        this.pyrCurr[0],
-        this.rtFlowBwdFiltered,
-        true,
-        this.params.staticLockStrength
+      const rawBwdRt = this._runDirectionalFlow(
+        this.pyrCurr,
+        this.pyrPrev,
+        this.flowBwdLevels,
+        activeBwdRt,
+        this.params.staticLockStrength,
+        minLvl
       );
 
       // Optional Smooth Unmasked Flow (only when user selects Dense Flow comparison)
@@ -685,29 +932,38 @@ export class UpscalerEngine {
         this.params.rightMode === INTERP_MODES.dense ||
         this.params.computeDenseBaseline;
       if (needsDense) {
-        this._runFlowFilter(this.flowFwdLevels[0], this.pyrPrev[0], this.rtFlowDenseFwd, false, 0.0);
-        this._runFlowFilter(this.flowBwdLevels[0], this.pyrCurr[0], this.rtFlowDenseBwd, false, 0.0);
+        this._runFlowFilter(rawFwdRt, this.pyrPrev[minLvl], this.rtFlowDenseFwd, false, 0.0, true);
+        this._runFlowFilter(rawBwdRt, this.pyrCurr[minLvl], this.rtFlowDenseBwd, false, 0.0, true);
       }
 
-      // Pass 5: Forward-Backward Consistency & Occlusion / Disocclusion Map
+      // Pass 4: Forward-Backward Consistency & Occlusion / Disocclusion Map
       {
         gl.useProgram(this.progOcclusion.program);
         const u = this.progOcclusion.uniforms;
-        this._bindTex(0, this.rtFlowFwdFiltered.tex, u.uFlowFwd);
-        this._bindTex(1, this.rtFlowBwdFiltered.tex, u.uFlowBwd);
+        this._bindTex(0, activeFwdRt.tex, u.uFlowFwd);
+        this._bindTex(1, activeBwdRt.tex, u.uFlowBwd);
         this._bindTex(2, this.rtMaskCurr.tex, u.uStaticMask);
-        gl.uniform2f(u.uFlowSize, this.rtFlowFwdFiltered.width, this.rtFlowFwdFiltered.height);
-        this._drawFullscreen(this.rtOcclusion);
+        gl.uniform2f(u.uFlowSize, activeFwdRt.width, activeFwdRt.height);
+        this._drawFullscreen(activeOccRt);
       }
       this.flowPairId = this.framePairCount;
+
+      // In Fast (1/4-res) mode, pre-compute the single t=0.5 midpoint splat & tiles once per pair!
+      if (isQuarter) {
+        this._runMidpointSplatAndTiles(0.5);
+      }
     }
 
-    // Pass 6: Tiny 16x9 Telemetry Summary Readback (throttled in VeloFlow mode to avoid mobile GPU stalls!)
-    if (!this.telemetry.isSceneCut && (!skipFlow || (this.framePairCount % 8 === 1))) {
+    // Pass 5: Tiny 16x9 Telemetry Summary Readback (runs on first flow frame after reset, then throttled every 6 frames!)
+    if (
+      !this.telemetry.isSceneCut &&
+      !skipFlow &&
+      (this.telemetry.hudCoveragePct === 0 || this.framePairCount % 6 === 1)
+    ) {
       gl.useProgram(this.progTelemetry.program);
       const u = this.progTelemetry.uniforms;
-      this._bindTex(0, this.rtFlowFwdFiltered.tex, u.uFlowFwd);
-      this._bindTex(1, this.rtOcclusion.tex, u.uOcclusion);
+      this._bindTex(0, activeFwdRt.tex, u.uFlowFwd);
+      this._bindTex(1, activeOccRt.tex, u.uOcclusion);
       this._bindTex(2, this.rtMaskCurr.tex, u.uStaticMask);
       this._drawFullscreen(this.rtTelemetry);
 
@@ -717,7 +973,7 @@ export class UpscalerEngine {
       let sumOcc = 0;
       const total = 16 * 9;
       for (let i = 0; i < total; i++) {
-        sumSpeed += (this._statsReadBuf[i * 4] / 255) * 64.0;
+        sumSpeed += (this._statsReadBuf[i * 4] / 255) * 64.0 * (isQuarter ? 2.0 : 1.0);
         sumHud += this._statsReadBuf[i * 4 + 1] / 255;
         sumOcc += this._statsReadBuf[i * 4 + 2] / 255;
       }
@@ -733,7 +989,7 @@ export class UpscalerEngine {
 
   /**
    * Render an interpolated display frame at phase alpha in [0, 1].
-   * Runs only the single fast synthesis pass (~0.3ms on GPU).
+   * Runs the cached Z-buffered midpoint splat (if phase changed) + single native synthesis pass.
    * @param {number} alpha
    * @param {{ cleanExport?: boolean }} [opts]
    */
@@ -742,31 +998,56 @@ export class UpscalerEngine {
     const t0 = performance.now();
     const gl = this.gl;
     const p = this.params;
+    const clampedAlpha = Math.max(0, Math.min(1, alpha));
+
+    const rifeSynced = this.hasRifeTexture && this.rifePairId === this.framePairCount;
+    const neuralFlowSynced = this.hasNeuralFlow && this.rifePairId === this.framePairCount;
+
+    const usesMemc =
+      p.leftMode === INTERP_MODES.uiAware ||
+      p.rightMode === INTERP_MODES.uiAware ||
+      ((p.leftMode === INTERP_MODES.rife || p.rightMode === INTERP_MODES.rife) &&
+        !rifeSynced &&
+        !neuralFlowSynced);
+
+    if (usesMemc && clampedAlpha > 0.005 && clampedAlpha < 0.995) {
+      this._runMidpointSplatAndTiles(clampedAlpha);
+    }
+
+    const isQuarter = this.activeFlowScale > 3.0;
+    const activeFwdRt = isQuarter ? this.rtQFlowFwdFiltered : this.rtFlowFwdFiltered;
+    const activeBwdRt = isQuarter ? this.rtQFlowBwdFiltered : this.rtFlowBwdFiltered;
+    const activeOccRt = isQuarter ? this.rtQOcclusion : this.rtOcclusion;
+    const activeMidRt = isQuarter ? this.rtQMidFlow : this.rtMidFlow;
 
     gl.useProgram(this.progSynthesize.program);
     const u = this.progSynthesize.uniforms;
 
     this._bindTex(0, this.texPrev, u.uPrev);
     this._bindTex(1, this.texCurr, u.uCurr);
-    this._bindTex(2, this.rtFlowFwdFiltered.tex, u.uFlowFwd);
-    this._bindTex(3, this.rtFlowBwdFiltered.tex, u.uFlowBwd);
+    this._bindTex(2, activeFwdRt.tex, u.uFlowFwd);
+    this._bindTex(3, activeBwdRt.tex, u.uFlowBwd);
     this._bindTex(4, this.rtFlowDenseFwd.tex, u.uFlowDenseFwd);
     this._bindTex(5, this.rtFlowDenseBwd.tex, u.uFlowDenseBwd);
-    this._bindTex(6, this.rtOcclusion.tex, u.uOcclusion);
+    this._bindTex(6, activeOccRt.tex, u.uOcclusion);
     this._bindTex(7, this.rtMaskCurr.tex, u.uStaticMask);
     this._bindTex(8, this.texRife, u.uRifeTex);
-    const rifeSynced = this.hasRifeTexture && this.rifePairId === this.framePairCount;
     gl.uniform1i(u.uHasRife, rifeSynced ? 1 : 0);
 
     this._bindTex(9, this.texNeuralFlow, u.uNeuralFlow);
     this._bindTex(10, this.texNeuralMask, u.uNeuralMask);
     this._bindTex(11, this.rtTileFlowB.tex, u.uTileFlow);
-    const neuralFlowSynced = this.hasNeuralFlow && this.rifePairId === this.framePairCount;
     gl.uniform1i(u.uHasNeuralFlow, neuralFlowSynced ? 1 : 0);
-    gl.uniform2f(u.uTileUvSize, 1.0 / this.rtTileFlowB.width, 1.0 / this.rtTileFlowB.height);
+
+    this._bindTex(12, activeMidRt.tex, u.uMidFlow);
+    this._bindTex(13, this.rtMemcTileA.tex, u.uMemcTileFlow);
+    const midFlowSynced = this.hasMidFlow && this._splatPairId === this.framePairCount;
+    gl.uniform1i(u.uHasMidFlow, midFlowSynced ? 1 : 0);
+    gl.uniform1f(u.uMidFlowScale, this.activeFlowScale);
+    gl.uniform2f(u.uTileUvSize, 1.0 / this.rtMemcTileA.width, 1.0 / this.rtMemcTileA.height);
 
     gl.uniform2f(u.uResolution, this.width, this.height);
-    gl.uniform1f(u.uAlpha, Math.max(0, Math.min(1, alpha)));
+    gl.uniform1f(u.uAlpha, clampedAlpha);
     gl.uniform1f(u.uIsSceneCut, this.telemetry.isSceneCut ? 1.0 : 0.0);
     gl.uniform1i(u.uLeftMode, p.leftMode);
     gl.uniform1i(u.uRightMode, p.rightMode);

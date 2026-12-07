@@ -14,7 +14,7 @@ const MODE_LABELS = {
   [INTERP_MODES.original]: 'Original',
   [INTERP_MODES.blend]: 'Linear Blend',
   [INTERP_MODES.dense]: 'Dense Flow',
-  [INTERP_MODES.uiAware]: 'UI-Aware Flow',
+  [INTERP_MODES.uiAware]: 'VeloFlow GPU (MEMC)',
   [INTERP_MODES.rife]: 'RIFE Neural',
 };
 
@@ -31,9 +31,11 @@ class VeloFrameApp {
     this.viewportWrap = document.getElementById('viewport-wrap');
     this.videoEl = document.getElementById('hidden-video');
 
+    this._cacheDom();
     try {
       this.engine = new UpscalerEngine(this.canvas);
     } catch (err) {
+      console.error('VeloFrame init error:', err);
       this._showNotice(err.message || 'WebGL2 initialization failed.', true);
       throw err;
     }
@@ -78,7 +80,6 @@ class VeloFrameApp {
     this.sceneCutFlashUntilMs = 0;
     this.lastKnownCutCount = 0;
 
-    this._cacheDom();
     this._bindEvents();
     this._initHardwareFooter();
     this._updateSplitHandlePosition();
@@ -512,7 +513,11 @@ class VeloFrameApp {
     this.dom.radiusBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         this.engine.params.searchRadius = parseInt(btn.dataset.radius, 10);
+        this.engine._splatPairId = -1;
         this.dom.radiusBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        if (!this.isPlaying && this._isSynthetic()) {
+          this._seedSyntheticPair();
+        }
       });
     });
 
@@ -922,10 +927,16 @@ class VeloFrameApp {
 
   _seedSyntheticPair() {
     const dt = 1 / this.simulatedSourceFps;
-    const frameIdx = Math.max(1, Math.floor(this.simTimeSec / dt));
+    const frameIdx = Math.max(4, Math.floor(this.simTimeSec / dt));
     this.simTimeSec = frameIdx * dt;
-    this.synth.renderAt((frameIdx - 1) * dt);
-    this._pushSourceFrame(this.synth.canvas);
+    // Warm up temporal static HUD persistence over 4 prior frames (zero flow cost on warm-up frames!)
+    for (let k = 4; k >= 1; k--) {
+      this.synth.renderAt((frameIdx - k) * dt);
+      this.engine.pushSourceFrame(this.synth.canvas, { skipFlow: true });
+      if (k === 1 && this.rife.isReady) {
+        this.rife.pushSourceSnapshot(this.synth.canvas);
+      }
+    }
     this.synth.renderAt(frameIdx * dt);
     this._pushSourceFrame(this.synth.canvas);
     this.lastSynthFrameIdx = frameIdx;
@@ -1257,8 +1268,13 @@ class VeloFrameApp {
     // Bind exact phase-matched RIFE texture for current source pair before GPU synthesis
     this._syncRifeTextureForAlpha(this.currentAlpha);
 
-    // Render interpolated display frame on GPU
-    this.engine.renderInterpolatedFrame(this.currentAlpha, { cleanExport: false });
+    // When paused & idle, skip redundant 60Hz GPU re-draws unless a parameter/phase/loupe changed!
+    const p = this.engine.params;
+    const renderKey = `${this.engine.framePairCount}|${this.currentAlpha.toFixed(4)}|${p.leftMode}|${p.rightMode}|${p.viewLayout}|${p.splitPos.toFixed(4)}|${p.overlayMode}|${p.sharpness.toFixed(3)}|${p.staticLockStrength.toFixed(3)}|${p.searchRadius}|${p.loupeEnabled}|${p.loupePos[0].toFixed(3)},${p.loupePos[1].toFixed(3)}|${this.engine.rifePairId}|${this.engine.rifeAlpha}|${this.engine.hasRifeTexture}|${this.engine.hasNeuralFlow}`;
+    if (this.isPlaying || this.exporter.isRecording || renderKey !== this._lastRenderKey) {
+      this.engine.renderInterpolatedFrame(this.currentAlpha, { cleanExport: false });
+      this._lastRenderKey = renderKey;
+    }
 
     // Capture frame if live recording is active
     if (this.exporter.isRecording) {
