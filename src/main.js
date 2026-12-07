@@ -1,0 +1,1114 @@
+import './style.css';
+import {
+  UpscalerEngine,
+  INTERP_MODES,
+  VIEW_LAYOUTS,
+  OVERLAY_MODES,
+} from './engine/UpscalerEngine.js';
+import { RifeOnnxEngine } from './engine/RifeOnnxEngine.js';
+import { SyntheticSceneSource } from './sources/syntheticScenes.js';
+import { VideoExporter } from './export/videoExporter.js';
+import { TelemetrySparkline } from './ui/telemetryChart.js';
+
+const MODE_LABELS = {
+  [INTERP_MODES.original]: 'Original',
+  [INTERP_MODES.blend]: 'Linear Blend',
+  [INTERP_MODES.dense]: 'Dense Flow',
+  [INTERP_MODES.uiAware]: 'UI-Aware Flow',
+  [INTERP_MODES.rife]: 'RIFE Neural',
+};
+
+function formatTime(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${s < 10 ? '0' : ''}${s}`;
+}
+
+class VeloFrameApp {
+  constructor() {
+    this.canvas = document.getElementById('gl-canvas');
+    this.viewportWrap = document.getElementById('viewport-wrap');
+    this.videoEl = document.getElementById('hidden-video');
+
+    try {
+      this.engine = new UpscalerEngine(this.canvas);
+    } catch (err) {
+      this._showNotice(err.message || 'WebGL2 initialization failed.', true);
+      throw err;
+    }
+
+    this.synth = new SyntheticSceneSource(1280, 720);
+    this.rife = new RifeOnnxEngine();
+    this.exporter = new VideoExporter(this.engine);
+    this.sparkline = new TelemetrySparkline(document.getElementById('telemetry-sparkline'));
+
+    // Playback & timing state
+    this.sourceKind = 'carplay-nav'; // 'carplay-nav' | 'android-auto' | 'ui-stress' | 'file' | 'screen' | 'camera'
+    this.isPlaying = true;
+    this.playbackSpeed = 1.0;
+    this.rateMode = '3x'; // '2x' | '3x' | '4x' | '60fps' | '120fps'
+    this.simulatedSourceFps = 20;
+
+    this.simTimeSec = 0;
+    this.lastSynthFrameIdx = -1;
+    this.currentAlpha = 0;
+    this.manualAlpha = 0;
+
+    // Video / live media tracking
+    this.loadedVideoUrl = null;
+    this.activeMediaStream = null;
+    this.lastVideoArrivalMs = performance.now();
+    this.measuredSourceDeltaMs = 1000 / 24;
+    this.lastVideoMediaTime = -1;
+    this._rvfcHandle = null;
+
+    // FPS & telemetry smoothing
+    this.lastRafMs = performance.now();
+    this.emaFrameMs = 16.6;
+    this.emaSourceFps = 20;
+    this.displayFrameTimestamps = [];
+    this.lastUiUpdateMs = 0;
+    this.sceneCutFlashUntilMs = 0;
+    this.lastKnownCutCount = 0;
+
+    this._cacheDom();
+    this._bindEvents();
+    this._initHardwareFooter();
+    this._updateSplitHandlePosition();
+    this._updateBadges();
+
+    // Seed initial frame pair cleanly
+    this._seedSyntheticPair();
+    requestAnimationFrame((t) => this._loop(t));
+  }
+
+  _cacheDom() {
+    this.dom = {
+      sourceBtns: Array.from(document.querySelectorAll('.source-strip .seg-btn')),
+      fileInput: document.getElementById('video-file-input'),
+      dropOverlay: document.getElementById('drop-overlay'),
+      stageNotice: document.getElementById('stage-notice'),
+      splitHandle: document.getElementById('split-handle'),
+      badgeLeft: document.getElementById('badge-left'),
+      badgeRight: document.getElementById('badge-right'),
+      badgeLeftMode: document.getElementById('badge-left-mode'),
+      badgeLeftFps: document.getElementById('badge-left-fps'),
+      badgeRightMode: document.getElementById('badge-right-mode'),
+      badgeRightFps: document.getElementById('badge-right-fps'),
+      sceneCutToast: document.getElementById('scene-cut-toast'),
+
+      btnPlayPause: document.getElementById('btn-play-pause'),
+      iconPlay: document.getElementById('icon-play'),
+      iconPause: document.getElementById('icon-pause'),
+      btnStepFrame: document.getElementById('btn-step-frame'),
+      btnStepSub: document.getElementById('btn-step-sub'),
+      speedBtns: Array.from(document.querySelectorAll('[data-speed]')),
+      videoScrubberWrap: document.getElementById('video-scrubber-wrap'),
+      videoScrubber: document.getElementById('video-scrubber'),
+      videoTimeCurr: document.getElementById('video-time-curr'),
+      videoTimeDur: document.getElementById('video-time-dur'),
+      synthStatusWrap: document.getElementById('synth-status-wrap'),
+      phaseFill: document.getElementById('phase-fill'),
+      phaseReadout: document.getElementById('phase-readout'),
+
+      // Telemetry
+      telSrcFps: document.getElementById('tel-src-fps'),
+      telOutFps: document.getElementById('tel-out-fps'),
+      telMult: document.getElementById('tel-mult'),
+      telFlowMs: document.getElementById('tel-flow-ms'),
+      telSynthMs: document.getElementById('tel-synth-ms'),
+      telHudPct: document.getElementById('tel-hud-pct'),
+      telMotionPx: document.getElementById('tel-motion-px'),
+      telCuts: document.getElementById('tel-cuts'),
+      telCutStatus: document.getElementById('tel-cut-status'),
+
+      // Inspector controls
+      inspectorRail: document.getElementById('inspector-rail'),
+      btnToggleInspector: document.getElementById('btn-toggle-inspector'),
+      cadenceSummary: document.getElementById('cadence-summary'),
+      rateBtns: Array.from(document.querySelectorAll('[data-rate]')),
+      simFpsControl: document.getElementById('sim-fps-control'),
+      sliderSimFps: document.getElementById('slider-sim-fps'),
+      valSimFps: document.getElementById('val-sim-fps'),
+
+      selectRightMode: document.getElementById('select-right-mode'),
+      selectLeftMode: document.getElementById('select-left-mode'),
+      sliderHudLock: document.getElementById('slider-hud-lock'),
+      valHudLock: document.getElementById('val-hud-lock'),
+      sliderSharpness: document.getElementById('slider-sharpness'),
+      valSharpness: document.getElementById('val-sharpness'),
+      sliderScenecut: document.getElementById('slider-scenecut'),
+      valScenecut: document.getElementById('val-scenecut'),
+      radiusBtns: Array.from(document.querySelectorAll('[data-radius]')),
+
+      layoutBtns: Array.from(document.querySelectorAll('[data-layout]')),
+      overlayBtns: Array.from(document.querySelectorAll('[data-overlay]')),
+      toggleLoupe: document.getElementById('toggle-loupe'),
+
+      // Export
+      selectExportFps: document.getElementById('select-export-fps'),
+      selectExportBitrate: document.getElementById('select-export-bitrate'),
+      toggleExportSplit: document.getElementById('toggle-export-split'),
+      btnRecordTop: document.getElementById('btn-record-top'),
+      recordTopLabel: document.getElementById('record-top-label'),
+      btnRecordPanel: document.getElementById('btn-record-panel'),
+      recordPanelLabel: document.getElementById('record-panel-label'),
+      btnSnapshotTop: document.getElementById('btn-snapshot-top'),
+      btnExportFile: document.getElementById('btn-export-file'),
+      exportProgressWrap: document.getElementById('export-progress-wrap'),
+      exportProgressLabel: document.getElementById('export-progress-label'),
+      exportProgressBar: document.getElementById('export-progress-bar'),
+      btnCancelExport: document.getElementById('btn-cancel-export'),
+
+      hwPrecision: document.getElementById('hw-precision'),
+      hwGpu: document.getElementById('hw-gpu'),
+
+      // Fullscreen / Theater controls
+      appShell: document.getElementById('app'),
+      btnFullscreenTop: document.getElementById('btn-fullscreen-top'),
+      btnFullscreenFab: document.getElementById('btn-fullscreen-fab'),
+      fsDock: document.getElementById('fs-dock'),
+      btnFsPlay: document.getElementById('btn-fs-play'),
+      fsSourceBtns: Array.from(document.querySelectorAll('[data-fs-source]')),
+      btnFsFill: document.getElementById('btn-fs-fill'),
+      btnFsSplit: document.getElementById('btn-fs-split'),
+      btnFsVectors: document.getElementById('btn-fs-vectors'),
+      btnFsHud: document.getElementById('btn-fs-hud'),
+      fsFpsReadout: document.getElementById('fs-fps-readout'),
+      btnFsExit: document.getElementById('btn-fs-exit'),
+
+      // RIFE ONNX WebGPU loader controls
+      btnLoadRife: document.getElementById('btn-load-rife'),
+      rifeFileInput: document.getElementById('rife-file-input'),
+      rifeProviderBadge: document.getElementById('rife-provider-badge'),
+      rifeStatus: document.getElementById('rife-status'),
+      valRifeMs: document.getElementById('val-rife-ms'),
+      rifeHeightBtns: Array.from(document.querySelectorAll('[data-rife-height]')),
+    };
+  }
+
+  _initHardwareFooter() {
+    const t = this.engine.telemetry;
+    this.dom.hwPrecision.textContent = t.useFloatFlow ? 'WebGL2 · RGBA16F' : 'WebGL2 · RGBA8';
+    this.dom.hwGpu.textContent = t.gpuRenderer;
+  }
+
+  _showNotice(msg, sticky = false) {
+    const el = this.dom.stageNotice;
+    el.textContent = msg;
+    el.hidden = false;
+    clearTimeout(this._noticeTimer);
+    if (!sticky) {
+      this._noticeTimer = setTimeout(() => {
+        el.hidden = true;
+      }, 3600);
+    }
+  }
+
+  _getPaintedCanvasRect() {
+    const wrapRect = this.viewportWrap.getBoundingClientRect();
+    const cw = this.canvas.width || 1280;
+    const ch = this.canvas.height || 720;
+    const isCover = this.canvas.classList.contains('fill-mode');
+    const scale = isCover
+      ? Math.max(wrapRect.width / cw, wrapRect.height / ch)
+      : Math.min(wrapRect.width / cw, wrapRect.height / ch);
+    const paintW = cw * scale;
+    const paintH = ch * scale;
+    const offX = (wrapRect.width - paintW) * 0.5;
+    const offY = (wrapRect.height - paintH) * 0.5;
+    return {
+      left: wrapRect.left + offX,
+      top: wrapRect.top + offY,
+      offX,
+      offY,
+      width: paintW,
+      height: paintH,
+    };
+  }
+
+  _updateSplitHandlePosition() {
+    const layout = this.engine.params.viewLayout;
+    const showSplit = layout === VIEW_LAYOUTS.split;
+    this.dom.splitHandle.style.display = showSplit ? 'flex' : 'none';
+    this.dom.badgeLeft.style.display = layout === VIEW_LAYOUTS.full ? 'none' : 'inline-flex';
+
+    if (showSplit) {
+      const rect = this._getPaintedCanvasRect();
+      const xPx = rect.offX + this.engine.params.splitPos * rect.width;
+      this.dom.splitHandle.style.left = `${xPx}px`;
+      this.dom.splitHandle.setAttribute('aria-valuenow', String(Math.round(this.engine.params.splitPos * 100)));
+    }
+  }
+
+  _bindEvents() {
+    // Source selector strip
+    this.dom.sourceBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const src = btn.dataset.source;
+        if (src === 'file') {
+          this.dom.fileInput.click();
+        } else if (src === 'screen') {
+          this._startScreenCapture();
+        } else if (src === 'camera') {
+          this._startCameraCapture();
+        } else {
+          this._activateSyntheticSource(src);
+        }
+      });
+    });
+
+    this.dom.fileInput.addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (file) this._loadVideoFile(file);
+      e.target.value = '';
+    });
+
+    // Drag-and-drop video upload onto viewport
+    let dragCounter = 0;
+    this.viewportWrap.addEventListener('dragenter', (e) => {
+      e.preventDefault();
+      dragCounter++;
+      this.dom.dropOverlay.hidden = false;
+    });
+    this.viewportWrap.addEventListener('dragover', (e) => e.preventDefault());
+    this.viewportWrap.addEventListener('dragleave', () => {
+      dragCounter = Math.max(0, dragCounter - 1);
+      if (dragCounter === 0) this.dom.dropOverlay.hidden = true;
+    });
+    this.viewportWrap.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dragCounter = 0;
+      this.dom.dropOverlay.hidden = true;
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      if (file.name.toLowerCase().endsWith('.onnx')) {
+        this._handleLoadRifeFile(file);
+      } else if (file.type.startsWith('video/')) {
+        this._loadVideoFile(file);
+      } else {
+        this._showNotice('Drop a video file (MP4/WebM/MOV) or a RIFE .onnx model.');
+      }
+    });
+
+    // Split-screen handle drag + double-click reset + keyboard arrows
+    let draggingSplit = false;
+    const setSplitFromClientX = (clientX) => {
+      const rect = this._getPaintedCanvasRect();
+      const norm = Math.max(0.02, Math.min(0.98, (clientX - rect.left) / Math.max(1, rect.width)));
+      this.engine.params.splitPos = norm;
+      this._updateSplitHandlePosition();
+    };
+
+    this.dom.splitHandle.addEventListener('pointerdown', (e) => {
+      draggingSplit = true;
+      this.dom.splitHandle.classList.add('dragging');
+      this.dom.splitHandle.setPointerCapture(e.pointerId);
+      setSplitFromClientX(e.clientX);
+    });
+    this.dom.splitHandle.addEventListener('pointermove', (e) => {
+      if (!draggingSplit) return;
+      setSplitFromClientX(e.clientX);
+    });
+    this.dom.splitHandle.addEventListener('pointerup', () => {
+      draggingSplit = false;
+      this.dom.splitHandle.classList.remove('dragging');
+    });
+    this.dom.splitHandle.addEventListener('dblclick', () => {
+      this.engine.params.splitPos = 0.5;
+      this._updateSplitHandlePosition();
+    });
+    this.dom.splitHandle.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft') {
+        this.engine.params.splitPos = Math.max(0.02, this.engine.params.splitPos - 0.02);
+        this._updateSplitHandlePosition();
+      } else if (e.key === 'ArrowRight') {
+        this.engine.params.splitPos = Math.min(0.98, this.engine.params.splitPos + 0.02);
+        this._updateSplitHandlePosition();
+      }
+    });
+
+    // Loupe cursor tracking over viewport
+    this.viewportWrap.addEventListener('pointermove', (e) => {
+      if (!this.engine.params.loupeEnabled) return;
+      const rect = this._getPaintedCanvasRect();
+      const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+      this.engine.params.loupePos = [nx, ny];
+    });
+
+    // Transport controls
+    this.dom.btnPlayPause.addEventListener('click', () => this._togglePlay());
+    this.dom.btnStepFrame.addEventListener('click', () => this._stepSourceFrame());
+    this.dom.btnStepSub.addEventListener('click', () => this._stepSubFrame());
+
+    this.dom.speedBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.playbackSpeed = parseFloat(btn.dataset.speed);
+        this.dom.speedBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        if (this.sourceKind === 'file') {
+          this.videoEl.playbackRate = this.playbackSpeed;
+        }
+      });
+    });
+
+    // Video timeline scrubbing
+    this.dom.videoScrubber.addEventListener('input', () => {
+      if (this.sourceKind !== 'file' || !this.videoEl.duration) return;
+      const t = (parseFloat(this.dom.videoScrubber.value) / 1000) * this.videoEl.duration;
+      this.videoEl.currentTime = t;
+      this.engine.resetTemporalState();
+    });
+
+    // Rate target buttons
+    this.dom.rateBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.rateMode = btn.dataset.rate;
+        this.dom.rateBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        this._updateBadges();
+      });
+    });
+
+    // Simulated source FPS slider
+    this.dom.sliderSimFps.addEventListener('input', () => {
+      this.simulatedSourceFps = parseInt(this.dom.sliderSimFps.value, 10);
+      this.dom.valSimFps.textContent = `${this.simulatedSourceFps} FPS`;
+      this.lastSynthFrameIdx = Math.floor(this.simTimeSec * this.simulatedSourceFps);
+      this._updateBadges();
+    });
+
+    // Algorithm selectors & tuning sliders
+    this.dom.selectRightMode.addEventListener('change', () => {
+      this.engine.params.rightMode = INTERP_MODES[this.dom.selectRightMode.value];
+      if (this.engine.params.rightMode === INTERP_MODES.rife && !this.rife.isReady) {
+        this._showNotice('Tap "Load RIFE .onnx from Downloads" to run neural RIFE (using UI-Aware fallback until loaded).');
+      }
+      this._updateBadges();
+    });
+    this.dom.selectLeftMode.addEventListener('change', () => {
+      this.engine.params.leftMode = INTERP_MODES[this.dom.selectLeftMode.value];
+      if (this.engine.params.leftMode === INTERP_MODES.rife && !this.rife.isReady) {
+        this._showNotice('Load a RIFE .onnx model to compare RIFE Neural on the left.');
+      }
+      this._updateBadges();
+    });
+
+    // RIFE Neural ONNX WebGPU Loader
+    this.dom.btnLoadRife?.addEventListener('click', () => this.dom.rifeFileInput?.click());
+    this.dom.rifeFileInput?.addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (file) this._handleLoadRifeFile(file);
+      e.target.value = '';
+    });
+    this.dom.rifeHeightBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const h = parseInt(btn.dataset.rifeHeight, 10);
+        this.rife.setMaxHeight(h);
+        this.dom.rifeHeightBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        if (this.rife.isReady) this._scheduleRifeInference();
+      });
+    });
+
+    this.dom.sliderHudLock.addEventListener('input', () => {
+      const pct = parseInt(this.dom.sliderHudLock.value, 10);
+      this.engine.params.staticLockStrength = pct / 100;
+      this.dom.valHudLock.textContent = `${pct}%`;
+    });
+
+    this.dom.sliderSharpness.addEventListener('input', () => {
+      const pct = parseInt(this.dom.sliderSharpness.value, 10);
+      this.engine.params.sharpness = pct / 100;
+      this.dom.valSharpness.textContent = `${pct}%`;
+    });
+
+    this.dom.sliderScenecut.addEventListener('input', () => {
+      const val = parseFloat(this.dom.sliderScenecut.value);
+      this.engine.params.sceneCutThreshold = val;
+      this.dom.valScenecut.textContent = val.toFixed(3);
+    });
+
+    this.dom.radiusBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.engine.params.searchRadius = parseInt(btn.dataset.radius, 10);
+        this.dom.radiusBtns.forEach((b) => b.classList.toggle('active', b === btn));
+      });
+    });
+
+    // View layout & diagnostic overlays
+    this.dom.layoutBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.engine.params.viewLayout = VIEW_LAYOUTS[btn.dataset.layout];
+        this.dom.layoutBtns.forEach((b) => b.classList.toggle('active', b === btn));
+        this._updateSplitHandlePosition();
+      });
+    });
+
+    this.dom.overlayBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.engine.params.overlayMode = OVERLAY_MODES[btn.dataset.overlay];
+        this.dom.overlayBtns.forEach((b) => b.classList.toggle('active', b === btn));
+      });
+    });
+
+    this.dom.toggleLoupe.addEventListener('change', () => {
+      this.engine.params.loupeEnabled = this.dom.toggleLoupe.checked;
+      this.dom.splitHandle.classList.toggle('loupe-dim', this.dom.toggleLoupe.checked);
+    });
+
+    // Export actions
+    const toggleRecord = () => this._toggleRecording();
+    this.dom.btnRecordTop.addEventListener('click', toggleRecord);
+    this.dom.btnRecordPanel.addEventListener('click', toggleRecord);
+    this.dom.btnSnapshotTop.addEventListener('click', () => this.exporter.downloadSnapshot());
+    this.dom.btnExportFile.addEventListener('click', () => this._startBatchFileExport());
+    this.dom.btnCancelExport.addEventListener('click', () => this.exporter.cancelBatchExport());
+
+    // Mobile inspector toggle
+    this.dom.btnToggleInspector.addEventListener('click', () => {
+      this.dom.inspectorRail.classList.toggle('collapsed-mobile');
+      setTimeout(() => this._updateSplitHandlePosition(), 30);
+    });
+
+    // Fullscreen / Theater visualization controls
+    this.isTheater = false;
+    this.fsFillMode = true;
+    this.fsHudHidden = false;
+    this.dom.btnFullscreenTop?.addEventListener('click', () => this._setFullscreen(true));
+    this.dom.btnFullscreenFab?.addEventListener('click', () => this._setFullscreen(true));
+    this.dom.btnFsExit?.addEventListener('click', () => this._setFullscreen(false));
+    this.dom.btnFsPlay?.addEventListener('click', () => this._togglePlay());
+    this.canvas.addEventListener('dblclick', () => this._setFullscreen(!this.isTheater));
+    this.dom.fsSourceBtns.forEach((btn) => {
+      btn.addEventListener('click', () => this._activateSyntheticSource(btn.dataset.fsSource));
+    });
+    this.dom.btnFsFill?.addEventListener('click', () => {
+      this.fsFillMode = !this.fsFillMode;
+      this._applyVideoFillMode();
+      this._syncFullscreenDock();
+    });
+    this.dom.btnFsHud?.addEventListener('click', () => {
+      this.fsHudHidden = !this.fsHudHidden;
+      this.viewportWrap.classList.toggle('hud-hidden', this.fsHudHidden);
+      this._syncFullscreenDock();
+    });
+    this.dom.btnFsSplit?.addEventListener('click', () => {
+      const next = this.engine.params.viewLayout === VIEW_LAYOUTS.split ? VIEW_LAYOUTS.full : VIEW_LAYOUTS.split;
+      this.engine.params.viewLayout = next;
+      const key = next === VIEW_LAYOUTS.split ? 'split' : 'full';
+      this.dom.layoutBtns.forEach((b) => b.classList.toggle('active', b.dataset.layout === key));
+      this._syncFullscreenDock();
+      this._updateSplitHandlePosition();
+    });
+    this.dom.btnFsVectors?.addEventListener('click', () => {
+      const next = this.engine.params.overlayMode === OVERLAY_MODES.vectors ? OVERLAY_MODES.none : OVERLAY_MODES.vectors;
+      this.engine.params.overlayMode = next;
+      const key = next === OVERLAY_MODES.vectors ? 'vectors' : 'none';
+      this.dom.overlayBtns.forEach((b) => b.classList.toggle('active', b.dataset.overlay === key));
+      this._syncFullscreenDock();
+    });
+    document.addEventListener('fullscreenchange', () => {
+      if (!document.fullscreenElement && this.isTheater && this._enteredNativeFs) {
+        this._enteredNativeFs = false;
+        this._setFullscreen(false);
+      } else if (this.isTheater) {
+        setTimeout(() => this._applyVideoFillMode(), 60);
+      }
+      setTimeout(() => this._updateSplitHandlePosition(), 80);
+    });
+
+    // Keyboard shortcuts: Space (play/pause), F (fullscreen toggle), H (toggle badges), Esc (exit fullscreen)
+    window.addEventListener('keydown', (e) => {
+      if (['INPUT', 'SELECT', 'BUTTON'].includes(document.activeElement?.tagName)) return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        this._togglePlay();
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        this._setFullscreen(!this.isTheater);
+      } else if ((e.key === 'h' || e.key === 'H') && this.isTheater) {
+        this.fsHudHidden = !this.fsHudHidden;
+        this.viewportWrap.classList.toggle('hud-hidden', this.fsHudHidden);
+        this._syncFullscreenDock();
+      } else if (e.key === 'Escape' && this.isTheater) {
+        this._setFullscreen(false);
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      if (this.isTheater) this._applyVideoFillMode();
+      this._updateSplitHandlePosition();
+    });
+  }
+
+  _applyVideoFillMode() {
+    const maximize = this.isTheater && this.fsFillMode;
+    if (this._isSynthetic()) {
+      this.canvas.classList.remove('fill-mode');
+      let targetW = 1280;
+      let targetH = 720;
+      if (maximize) {
+        const r = this.viewportWrap.getBoundingClientRect();
+        const aspect = Math.max(1.05, Math.min(2.6, (r.width || 1280) / Math.max(1, r.height || 720)));
+        // Keep total pixel budget near ~920k pixels so GPU stays locked at 60-120 FPS
+        const area = 1280 * 720;
+        targetW = Math.round(Math.sqrt(area * aspect) / 8) * 8;
+        targetH = Math.round((targetW / aspect) / 8) * 8;
+      }
+      if (this.synth.canvas.width !== targetW || this.synth.canvas.height !== targetH) {
+        this.synth.setSize(targetW, targetH);
+        this.engine.resize(targetW, targetH);
+        this._seedSyntheticPair();
+      }
+    } else {
+      this.canvas.classList.toggle('fill-mode', maximize);
+    }
+    this._updateSplitHandlePosition();
+  }
+
+  _setFullscreen(enable) {
+    this.isTheater = Boolean(enable);
+    this.dom.appShell.classList.toggle('theater-mode', this.isTheater);
+    if (this.dom.fsDock) this.dom.fsDock.hidden = !this.isTheater;
+    if (!this.isTheater) {
+      this.fsHudHidden = false;
+      this.viewportWrap.classList.remove('hud-hidden');
+    }
+    this._syncFullscreenDock();
+
+    if (this.isTheater) {
+      if (this.viewportWrap.requestFullscreen && !document.fullscreenElement) {
+        this._enteredNativeFs = true;
+        this.viewportWrap.requestFullscreen().catch(() => {
+          document.documentElement.requestFullscreen?.().catch(() => {
+            this._enteredNativeFs = false;
+          });
+        });
+      }
+    } else if (document.fullscreenElement && document.exitFullscreen) {
+      this._enteredNativeFs = false;
+      document.exitFullscreen().catch(() => {});
+    }
+    requestAnimationFrame(() => this._applyVideoFillMode());
+    setTimeout(() => this._applyVideoFillMode(), 110);
+  }
+
+  _syncFullscreenDock() {
+    if (!this.dom.fsDock) return;
+    this.dom.btnFsPlay.textContent = this.isPlaying ? 'Pause' : 'Play';
+    this.dom.fsSourceBtns.forEach((b) => b.classList.toggle('active', b.dataset.fsSource === this.sourceKind));
+    if (this.dom.btnFsFill) {
+      this.dom.btnFsFill.textContent = this.fsFillMode ? 'Fill Screen' : 'Fit Video';
+      this.dom.btnFsFill.classList.toggle('active', this.fsFillMode);
+    }
+    if (this.dom.btnFsHud) {
+      this.dom.btnFsHud.textContent = this.fsHudHidden ? 'Show Badges' : 'Badges';
+      this.dom.btnFsHud.classList.toggle('active', !this.fsHudHidden);
+    }
+    const isSplit = this.engine.params.viewLayout === VIEW_LAYOUTS.split;
+    this.dom.btnFsSplit.textContent = isSplit ? 'Split Wipe' : 'Full View';
+    this.dom.btnFsSplit.classList.toggle('active', isSplit);
+    const hasVec = this.engine.params.overlayMode === OVERLAY_MODES.vectors;
+    this.dom.btnFsVectors.classList.toggle('active', hasVec);
+  }
+
+  _setActiveSourceButton(sourceId) {
+    this.dom.sourceBtns.forEach((b) => b.classList.toggle('active', b.dataset.source === sourceId));
+  }
+
+  _stopActiveMedia() {
+    if (this._rvfcHandle && typeof this.videoEl.cancelVideoFrameCallback === 'function') {
+      this.videoEl.cancelVideoFrameCallback(this._rvfcHandle);
+      this._rvfcHandle = null;
+    }
+    if (this.activeMediaStream) {
+      this.activeMediaStream.getTracks().forEach((t) => t.stop());
+      this.activeMediaStream = null;
+    }
+    this.videoEl.pause();
+    this.videoEl.srcObject = null;
+  }
+
+  _isSynthetic() {
+    return ['carplay-nav', 'android-auto', 'ui-stress'].includes(this.sourceKind);
+  }
+
+  _activateSyntheticSource(sceneId) {
+    this._stopActiveMedia();
+    this.sourceKind = sceneId;
+    this.synth.setScene(sceneId);
+    this._setActiveSourceButton(sceneId);
+
+    this.dom.simFpsControl.style.display = 'flex';
+    this.dom.videoScrubberWrap.hidden = true;
+    this.dom.synthStatusWrap.hidden = false;
+    this.dom.btnExportFile.disabled = !this.loadedVideoUrl;
+
+    this.engine.resetTemporalState();
+    this._applyVideoFillMode();
+    if (this.engine.framePairCount === 0) this._seedSyntheticPair();
+    this._updateBadges();
+    this._syncFullscreenDock();
+  }
+
+  async _handleLoadRifeFile(file) {
+    if (!file.name.toLowerCase().endsWith('.onnx')) {
+      this._showNotice('Please select a RIFE .onnx model file (e.g. rife415_lite.onnx).');
+      return;
+    }
+    const badge = this.dom.rifeProviderBadge;
+    const status = this.dom.rifeStatus;
+    if (badge) {
+      badge.textContent = 'LOADING…';
+      badge.className = 'rife-badge mono loading';
+    }
+    if (status) status.textContent = `Initializing ${file.name} on ${navigator.gpu ? 'WebGPU' : 'WASM'}…`;
+
+    try {
+      const info = await this.rife.loadModel(file);
+      if (badge) {
+        badge.textContent = `${info.provider} · ${info.dtype}`;
+        badge.className = 'rife-badge mono ready';
+      }
+      if (status) {
+        status.textContent = `Loaded ${info.modelName} (${info.schema}, ${info.dtype} on ${info.provider}).`;
+      }
+      // Automatically activate RIFE Neural on Right output and seed current frames!
+      this.engine.params.rightMode = INTERP_MODES.rife;
+      this.dom.selectRightMode.value = 'rife';
+      this.rife.resetSnapshots();
+      if (this._isSynthetic()) {
+        this._seedSyntheticPair();
+      } else if (this.videoEl.readyState >= 2) {
+        this.rife.pushSourceSnapshot(this.videoEl);
+        this.rife.pushSourceSnapshot(this.videoEl);
+        this._scheduleRifeInference();
+      }
+      this._updateBadges();
+      this._showNotice(`RIFE Neural active on ${info.provider} (${info.modelName})`);
+    } catch (err) {
+      if (badge) {
+        badge.textContent = 'ERROR';
+        badge.className = 'rife-badge mono';
+      }
+      if (status) status.textContent = err.message || 'Failed to load RIFE .onnx model.';
+      this._showNotice(err.message || 'Failed to load RIFE model.');
+    }
+  }
+
+  _isRifeActive() {
+    return (
+      this.rife.isReady &&
+      (this.engine.params.rightMode === INTERP_MODES.rife ||
+        this.engine.params.leftMode === INTERP_MODES.rife)
+    );
+  }
+
+  _pushSourceFrame(sourceEl) {
+    this.engine.pushSourceFrame(sourceEl);
+    if (this.rife.isReady) {
+      this.rife.pushSourceSnapshot(sourceEl);
+      if (this._isRifeActive() && !this.engine.telemetry.isSceneCut) {
+        this._scheduleRifeInference();
+      }
+    }
+  }
+
+  _scheduleRifeInference() {
+    if (!this.rife.isReady || this.rife.busy) return;
+    const phase = this.rife.inputSchema === 'concat6' || this.rife.inputSchema === 'pair' ? 0.5 : Math.max(0.15, Math.min(0.85, this.currentAlpha || 0.5));
+    this.rife.interpolateLatest(phase).then((outCanvas) => {
+      if (outCanvas) {
+        this.engine.uploadRifeFrame(outCanvas);
+        if (this.dom.valRifeMs) {
+          this.dom.valRifeMs.textContent = `${this.rife.lastInferMs.toFixed(1)} ms`;
+        }
+      }
+    }).catch((err) => {
+      if (this.dom.rifeStatus) this.dom.rifeStatus.textContent = `Inference error: ${err.message}`;
+    });
+  }
+
+  _seedSyntheticPair() {
+    const dt = 1 / this.simulatedSourceFps;
+    const frameIdx = Math.floor(this.simTimeSec / dt);
+    this.synth.renderAt(Math.max(0, (frameIdx - 1) * dt));
+    this._pushSourceFrame(this.synth.canvas);
+    this.synth.renderAt(frameIdx * dt);
+    this._pushSourceFrame(this.synth.canvas);
+    this.lastSynthFrameIdx = frameIdx;
+  }
+
+  _loadVideoFile(file) {
+    this._stopActiveMedia();
+    if (this.loadedVideoUrl) URL.revokeObjectURL(this.loadedVideoUrl);
+    this.loadedVideoUrl = URL.createObjectURL(file);
+
+    this.sourceKind = 'file';
+    this._setActiveSourceButton('file');
+    this.dom.simFpsControl.style.display = 'none';
+    this.dom.videoScrubberWrap.hidden = false;
+    this.dom.synthStatusWrap.hidden = true;
+    this.dom.btnExportFile.disabled = false;
+
+    this.videoEl.src = this.loadedVideoUrl;
+    this.videoEl.loop = true;
+    this.videoEl.playbackRate = this.playbackSpeed;
+    this.videoEl.onloadedmetadata = () => {
+      this.dom.videoTimeDur.textContent = formatTime(this.videoEl.duration);
+      this.engine.resize(this.videoEl.videoWidth || 1280, this.videoEl.videoHeight || 720);
+      this.engine.resetTemporalState();
+      this._updateSplitHandlePosition();
+      this.videoEl.play().catch(() => {});
+      this.isPlaying = true;
+      this._syncPlayIcon();
+      this._attachVideoFrameCallback();
+    };
+  }
+
+  async _startScreenCapture() {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      this._showNotice('Screen capture is not available in this browser context.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 30 } },
+        audio: false,
+      });
+      this._attachLiveStream(stream, 'screen');
+    } catch {
+      this._showNotice('Screen capture canceled.');
+    }
+  }
+
+  async _startCameraCapture() {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      this._showNotice('Camera capture is not available in this browser context.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+        audio: false,
+      });
+      this._attachLiveStream(stream, 'camera');
+    } catch {
+      this._showNotice('Camera permission denied or no capture device found.');
+    }
+  }
+
+  _attachLiveStream(stream, kind) {
+    this._stopActiveMedia();
+    this.activeMediaStream = stream;
+    this.sourceKind = kind;
+    this._setActiveSourceButton(kind);
+    this.dom.simFpsControl.style.display = 'none';
+    this.dom.videoScrubberWrap.hidden = true;
+    this.dom.synthStatusWrap.hidden = false;
+
+    const track = stream.getVideoTracks()[0];
+    if (track) {
+      track.onended = () => this._activateSyntheticSource('carplay-nav');
+    }
+
+    this.videoEl.srcObject = stream;
+    this.videoEl.onloadedmetadata = () => {
+      this.engine.resize(this.videoEl.videoWidth || 1280, this.videoEl.videoHeight || 720);
+      this.engine.resetTemporalState();
+      this._updateSplitHandlePosition();
+      this.videoEl.play().catch(() => {});
+      this.isPlaying = true;
+      this._syncPlayIcon();
+      this._attachVideoFrameCallback();
+    };
+  }
+
+  _attachVideoFrameCallback() {
+    if (typeof this.videoEl.requestVideoFrameCallback !== 'function') return;
+    const onFrame = (now, meta) => {
+      if (this._isSynthetic()) return;
+      if (this.videoEl.readyState >= 2) {
+        if (this.lastVideoMediaTime >= 0) {
+          const dtMediaMs = (meta.mediaTime - this.lastVideoMediaTime) * 1000;
+          if (dtMediaMs > 4 && dtMediaMs < 250) {
+            this.measuredSourceDeltaMs = this.measuredSourceDeltaMs * 0.8 + dtMediaMs * 0.2;
+          }
+        }
+        this.lastVideoMediaTime = meta.mediaTime;
+        this.lastVideoArrivalMs = now;
+        this._pushSourceFrame(this.videoEl);
+      }
+      this._rvfcHandle = this.videoEl.requestVideoFrameCallback(onFrame);
+    };
+    this._rvfcHandle = this.videoEl.requestVideoFrameCallback(onFrame);
+  }
+
+  _togglePlay() {
+    this.isPlaying = !this.isPlaying;
+    if (!this._isSynthetic()) {
+      if (this.isPlaying) this.videoEl.play().catch(() => {});
+      else this.videoEl.pause();
+    }
+    this._syncPlayIcon();
+  }
+
+  _syncPlayIcon() {
+    this.dom.iconPause.hidden = !this.isPlaying;
+    this.dom.iconPlay.hidden = this.isPlaying;
+    this._syncFullscreenDock();
+  }
+
+  _stepSourceFrame() {
+    this.isPlaying = false;
+    this._syncPlayIcon();
+    if (this._isSynthetic()) {
+      const dt = 1 / this.simulatedSourceFps;
+      this.simTimeSec += dt;
+      const idx = Math.floor(this.simTimeSec / dt);
+      this.synth.renderAt(idx * dt);
+      this._pushSourceFrame(this.synth.canvas);
+      this.lastSynthFrameIdx = idx;
+      this.manualAlpha = 0;
+      this.currentAlpha = 0;
+    } else if (this.sourceKind === 'file') {
+      this.videoEl.pause();
+      this.videoEl.currentTime = Math.min(this.videoEl.duration || 0, this.videoEl.currentTime + this.measuredSourceDeltaMs / 1000);
+      this.manualAlpha = 0;
+    }
+  }
+
+  _stepSubFrame() {
+    this.isPlaying = false;
+    this._syncPlayIcon();
+    if (this.sourceKind === 'file') this.videoEl.pause();
+    this.manualAlpha = (this.manualAlpha + 0.25) % 1.0001;
+    if (this.manualAlpha > 0.99) this.manualAlpha = 0;
+    this.currentAlpha = this.manualAlpha;
+  }
+
+  _getEffectiveSourceFps() {
+    if (this._isSynthetic()) return this.simulatedSourceFps;
+    return Math.max(5, Math.min(120, 1000 / Math.max(8, this.measuredSourceDeltaMs)));
+  }
+
+  _getTargetMultiplier(srcFps) {
+    if (this.rateMode === '2x') return 2;
+    if (this.rateMode === '3x') return 3;
+    if (this.rateMode === '4x') return 4;
+    if (this.rateMode === '60fps') return Math.max(1, 60 / srcFps);
+    if (this.rateMode === '120fps') return Math.max(1, 120 / srcFps);
+    return 3;
+  }
+
+  _quantizeAlpha(rawAlpha, srcFps) {
+    const mult = this._getTargetMultiplier(srcFps);
+    if (this.rateMode === '2x' || this.rateMode === '3x' || this.rateMode === '4x') {
+      const steps = Math.round(mult);
+      return Math.floor(Math.min(0.9999, Math.max(0, rawAlpha)) * steps) / steps;
+    }
+    // Target FPS mode (60/120 FPS): smooth continuous sub-frame phase paced to target rate
+    const steps = Math.max(1, Math.round(mult));
+    return Math.floor(Math.min(0.9999, Math.max(0, rawAlpha)) * steps) / steps;
+  }
+
+  _updateBadges() {
+    const srcFps = this._getEffectiveSourceFps();
+    const mult = this._getTargetMultiplier(srcFps);
+    const outFps = Math.round(srcFps * mult);
+
+    const leftMode = this.engine.params.leftMode;
+    const rightMode = this.engine.params.rightMode;
+
+    this.dom.badgeLeftMode.textContent = MODE_LABELS[leftMode];
+    this.dom.badgeRightMode.textContent = MODE_LABELS[rightMode];
+    this.dom.badgeLeftFps.textContent = leftMode === INTERP_MODES.original ? `${Math.round(srcFps)} FPS` : `${outFps} FPS`;
+    this.dom.badgeRightFps.textContent = rightMode === INTERP_MODES.original ? `${Math.round(srcFps)} FPS` : `${outFps} FPS`;
+    this.dom.cadenceSummary.textContent = `${mult.toFixed(1)}× · ${outFps} FPS`;
+  }
+
+  _toggleRecording() {
+    if (this.exporter.isRecording) {
+      this.exporter.stopRecording();
+      this._setRecordingUi(false);
+      return;
+    }
+    const fps = parseInt(this.dom.selectExportFps.value, 10) || 60;
+    const bitrateMbps = parseInt(this.dom.selectExportBitrate.value, 10) || 16;
+    try {
+      this.exporter.startRecording({
+        fps,
+        bitrateMbps,
+        onStop: () => {
+          this._setRecordingUi(false);
+          this._showNotice('Upscaled WebM video downloaded.');
+        },
+      });
+      this._setRecordingUi(true);
+    } catch (err) {
+      this._showNotice(err.message);
+    }
+  }
+
+  _setRecordingUi(active) {
+    this.dom.btnRecordTop.classList.toggle('recording', active);
+    this.dom.btnRecordPanel.classList.toggle('recording', active);
+    if (!active) {
+      this.dom.recordTopLabel.textContent = 'Record WebM';
+      this.dom.recordPanelLabel.textContent = 'Start Recording (WebM)';
+    }
+  }
+
+  async _startBatchFileExport() {
+    if (!this.loadedVideoUrl) return;
+    const srcFps = Math.round(this._getEffectiveSourceFps());
+    const mult = Math.max(2, Math.min(4, Math.round(this._getTargetMultiplier(srcFps))));
+    const bitrateMbps = parseInt(this.dom.selectExportBitrate.value, 10) || 16;
+
+    const wasPlaying = this.isPlaying;
+    this.isPlaying = false;
+    this.videoEl.pause();
+    this.dom.exportProgressWrap.hidden = false;
+    this.dom.btnExportFile.disabled = true;
+
+    try {
+      await this.exporter.exportVideoFile({
+        videoUrl: this.loadedVideoUrl,
+        sourceFps: srcFps,
+        multiplier: mult,
+        bitrateMbps,
+        onProgress: (ratio, cur, total) => {
+          const pct = Math.round(ratio * 100);
+          this.dom.exportProgressBar.style.width = `${pct}%`;
+          this.dom.exportProgressLabel.textContent = `Frame ${cur}/${total} (${pct}%)`;
+        },
+      });
+      this._showNotice(`Frame-exact ${mult}× upscaled WebM exported.`);
+    } catch (err) {
+      this._showNotice(err.message || 'Export failed.');
+    } finally {
+      this.dom.exportProgressWrap.hidden = true;
+      this.dom.btnExportFile.disabled = !this.loadedVideoUrl;
+      if (wasPlaying && this.sourceKind === 'file') {
+        this.isPlaying = true;
+        this.videoEl.play().catch(() => {});
+      }
+    }
+  }
+
+  _loop(nowMs) {
+    requestAnimationFrame((t) => this._loop(t));
+    if (this.exporter.isBatchExporting) return;
+
+    const dtMs = Math.min(100, Math.max(1, nowMs - this.lastRafMs));
+    this.lastRafMs = nowMs;
+    this.emaFrameMs = this.emaFrameMs * 0.9 + dtMs * 0.1;
+
+    const srcFps = this._getEffectiveSourceFps();
+
+    // Advance source frame & compute interpolation phase alpha
+    if (this._isSynthetic()) {
+      if (this.isPlaying) {
+        this.simTimeSec += (dtMs / 1000) * this.playbackSpeed;
+        const period = 1 / this.simulatedSourceFps;
+        const idx = Math.floor(this.simTimeSec / period);
+
+        if (idx !== this.lastSynthFrameIdx) {
+          if (idx > this.lastSynthFrameIdx + 1) {
+            this.synth.renderAt((idx - 1) * period);
+            this._pushSourceFrame(this.synth.canvas);
+          }
+          this.synth.renderAt(idx * period);
+          this._pushSourceFrame(this.synth.canvas);
+          this.lastSynthFrameIdx = idx;
+        }
+        const rawAlpha = (this.simTimeSec / period) - idx;
+        this.currentAlpha = this._quantizeAlpha(rawAlpha, srcFps);
+      }
+    } else {
+      // Video file / Screen / Camera
+      if (typeof this.videoEl.requestVideoFrameCallback !== 'function' && this.videoEl.readyState >= 2) {
+        if (this.videoEl.currentTime !== this.lastVideoMediaTime) {
+          const dtM = (this.videoEl.currentTime - this.lastVideoMediaTime) * 1000;
+          if (dtM > 4 && dtM < 250) {
+            this.measuredSourceDeltaMs = this.measuredSourceDeltaMs * 0.8 + dtM * 0.2;
+          }
+          this.lastVideoMediaTime = this.videoEl.currentTime;
+          this.lastVideoArrivalMs = nowMs;
+          this._pushSourceFrame(this.videoEl);
+        }
+      }
+      if (this.isPlaying) {
+        const effectivePeriod = this.measuredSourceDeltaMs / Math.max(0.1, this.playbackSpeed);
+        const rawAlpha = Math.max(0, Math.min(1, (nowMs - this.lastVideoArrivalMs) / Math.max(4, effectivePeriod)));
+        this.currentAlpha = this._quantizeAlpha(rawAlpha, srcFps);
+      }
+    }
+
+    // Render interpolated display frame on GPU
+    this.engine.renderInterpolatedFrame(this.currentAlpha, { cleanExport: false });
+
+    // Capture frame if live recording is active
+    if (this.exporter.isRecording) {
+      this.exporter.captureCurrentFrame(this.dom.toggleExportSplit.checked, this.currentAlpha);
+      const sec = this.exporter.getRecordingElapsedSec();
+      const label = `Stop (${formatTime(sec)})`;
+      this.dom.recordTopLabel.textContent = label;
+      this.dom.recordPanelLabel.textContent = label;
+    }
+
+    // Track scene cut events & sparkline
+    const tel = this.engine.telemetry;
+    if (tel.sceneCutCount !== this.lastKnownCutCount) {
+      this.lastKnownCutCount = tel.sceneCutCount;
+      this.sceneCutFlashUntilMs = nowMs + 950;
+    }
+
+    this.sparkline.push(dtMs, tel.gpuSynthMs + (tel.isSceneCut ? 0 : tel.gpuFlowMs * 0.15), tel.isSceneCut);
+
+    // Update DOM telemetry at ~15Hz to keep main thread zero-jank
+    if (nowMs - this.lastUiUpdateMs > 65) {
+      this.lastUiUpdateMs = nowMs;
+      this._updateTelemetryDom(nowMs, srcFps);
+      this.sparkline.draw();
+    }
+  }
+
+  _updateTelemetryDom(nowMs, srcFps) {
+    const tel = this.engine.telemetry;
+    const mult = this._getTargetMultiplier(srcFps);
+    const outFps = Math.round(srcFps * mult);
+
+    this.dom.telSrcFps.textContent = String(Math.round(srcFps));
+    this.dom.telOutFps.textContent = String(outFps);
+    this.dom.telMult.textContent = `${mult.toFixed(1)}×`;
+    if (this.dom.fsFpsReadout) {
+      this.dom.fsFpsReadout.textContent = `${Math.round(srcFps)} → ${outFps} FPS`;
+    }
+    this.dom.telFlowMs.textContent = tel.gpuFlowMs.toFixed(1);
+    this.dom.telSynthMs.textContent = tel.gpuSynthMs.toFixed(2);
+    this.dom.telHudPct.textContent = String(Math.round(tel.hudCoveragePct));
+    this.dom.telMotionPx.textContent = tel.meanMotionPx.toFixed(1);
+    this.dom.telCuts.textContent = String(tel.sceneCutCount);
+
+    const cutActive = nowMs < this.sceneCutFlashUntilMs || tel.isSceneCut;
+    this.dom.telCutStatus.textContent = cutActive ? 'CUT' : 'LOCK';
+    this.dom.telCutStatus.classList.toggle('active', cutActive);
+    this.dom.sceneCutToast.classList.toggle('visible', cutActive);
+
+    // Phase bar or video scrubber sync
+    if (this._isSynthetic() || this.sourceKind !== 'file') {
+      this.dom.phaseFill.style.width = `${Math.round(this.currentAlpha * 100)}%`;
+      this.dom.phaseReadout.textContent = this.currentAlpha.toFixed(2);
+    } else if (this.videoEl.duration) {
+      this.dom.videoTimeCurr.textContent = formatTime(this.videoEl.currentTime);
+      this.dom.videoScrubber.value = String(Math.round((this.videoEl.currentTime / this.videoEl.duration) * 1000));
+    }
+
+    this._updateBadges();
+  }
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  window.__veloframe = new VeloFrameApp();
+});

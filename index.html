@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>VeloFrame — Real-Time UI-Aware Video Frame Rate Upscaler</title>
+    <meta
+      name="description"
+      content="Real-time WebGL2 GPU video frame rate upscaler engineered for CarPlay, Android Auto, navigation maps, and computer-generated UI with static HUD protection, bidirectional optical flow, and occlusion-aware synthesis."
+    />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- Top Utility Bar -->
+      <header class="topbar">
+        <div class="brand">
+          <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2.5" y="4" width="19" height="16" rx="3.5" stroke="currentColor" stroke-width="1.8" />
+            <path d="M8 9.5L13 12L8 14.5V9.5Z" fill="#22c55e" />
+            <path d="M13.5 9.5L18.5 12L13.5 14.5V9.5Z" fill="#38bdf8" opacity="0.85" />
+          </svg>
+          <h1 class="brand-title">VeloFrame</h1>
+          <span class="brand-sub">UI-Aware GPU Upscaler</span>
+        </div>
+
+        <nav class="source-strip" aria-label="Video input source">
+          <button id="src-carplay" class="seg-btn active" data-source="carplay-nav" type="button">CarPlay Nav</button>
+          <button id="src-android" class="seg-btn" data-source="android-auto" type="button">Android Auto</button>
+          <button id="src-stress" class="seg-btn" data-source="ui-stress" type="button">UI Stress</button>
+          <button id="src-file" class="seg-btn" data-source="file" type="button">Video File</button>
+          <button id="src-screen" class="seg-btn" data-source="screen" type="button">Screen</button>
+          <button id="src-camera" class="seg-btn" data-source="camera" type="button">Camera</button>
+          <input id="video-file-input" type="file" accept="video/*" hidden />
+        </nav>
+
+        <div class="topbar-actions">
+          <button id="btn-fullscreen-top" class="btn-ghost" type="button" title="Fullscreen visualization (F)">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.5 6V2.5H6M10 2.5H13.5V6M13.5 10V13.5H10M6 13.5H2.5V10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>Fullscreen</span>
+          </button>
+          <button id="btn-snapshot-top" class="btn-ghost" type="button" title="Download PNG snapshot">
+            Snapshot
+          </button>
+          <button id="btn-record-top" class="btn-primary" type="button">
+            <span class="rec-dot" aria-hidden="true"></span>
+            <span id="record-top-label">Record WebM</span>
+          </button>
+          <button id="btn-toggle-inspector" class="btn-ghost mobile-only" type="button" aria-label="Toggle Inspector">
+            Controls
+          </button>
+        </div>
+      </header>
+
+      <!-- Main Workspace -->
+      <main class="workspace">
+        <!-- Viewport & Telemetry Column -->
+        <section class="stage-column" aria-label="Real-time upscaler preview">
+          <div id="viewport-wrap" class="viewport-wrap">
+            <canvas id="gl-canvas" class="gl-canvas" width="1280" height="720"></canvas>
+
+            <!-- Corner Comparison Readout Pills -->
+            <div id="badge-left" class="stage-badge stage-badge-left">
+              <span id="badge-left-mode">Original</span>
+              <span class="badge-sep">·</span>
+              <span id="badge-left-fps" class="mono">20 FPS</span>
+            </div>
+            <div id="badge-right" class="stage-badge stage-badge-right">
+              <span id="badge-right-mode">UI-Aware Flow</span>
+              <span class="badge-sep">·</span>
+              <span id="badge-right-fps" class="mono">60 FPS</span>
+            </div>
+
+            <!-- Scene Cut Flash Indicator -->
+            <div id="scene-cut-toast" class="scene-cut-toast" aria-live="polite">
+              SCENE CUT · CLEAN SNAP
+            </div>
+
+            <!-- Interactive Split-Screen Wipe Handle -->
+            <div
+              id="split-handle"
+              class="split-handle"
+              role="slider"
+              aria-label="Split-screen A/B comparison position"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="50"
+              tabindex="0"
+            >
+              <div class="split-knob" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                  <path d="M5.5 4L2 8L5.5 12M10.5 4L14 8L10.5 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </div>
+            </div>
+
+            <!-- Quick Fullscreen Toggle Button (normal mode corner) -->
+            <button id="btn-fullscreen-fab" class="fs-fab" type="button" title="Expand Fullscreen (F)" aria-label="Expand Fullscreen">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <path d="M2.5 6V2.5H6M10 2.5H13.5V6M13.5 10V13.5H10M6 13.5H2.5V10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+
+            <!-- Floating Fullscreen Control Dock (visible in Fullscreen/Theater mode) -->
+            <div id="fs-dock" class="fs-dock" hidden>
+              <button id="btn-fs-play" class="fs-btn" type="button" title="Play / Pause (Space)">Pause</button>
+              <span class="fs-sep"></span>
+              <button class="fs-btn active" data-fs-source="carplay-nav" type="button">CarPlay 3D</button>
+              <button class="fs-btn" data-fs-source="android-auto" type="button">Android Auto</button>
+              <button class="fs-btn" data-fs-source="ui-stress" type="button">UI Stress</button>
+              <span class="fs-sep"></span>
+              <button id="btn-fs-fill" class="fs-btn active" type="button" title="Toggle Fill Screen vs Fit aspect">Fill Screen</button>
+              <button id="btn-fs-split" class="fs-btn active" type="button">Split Wipe</button>
+              <button id="btn-fs-vectors" class="fs-btn" type="button">Vectors</button>
+              <button id="btn-fs-hud" class="fs-btn" type="button" title="Hide corner badges (H)">Badges</button>
+              <span class="fs-sep"></span>
+              <span id="fs-fps-readout" class="mono fs-readout">20 → 60 FPS</span>
+              <button id="btn-fs-exit" class="fs-btn fs-exit" type="button" title="Exit Fullscreen (Esc)">Exit</button>
+            </div>
+
+            <!-- Drag & Drop Video Overlay -->
+            <div id="drop-overlay" class="drop-overlay" hidden>
+              <div class="drop-box">
+                <div class="drop-title">Drop video file to upscale in real time</div>
+                <div class="drop-sub">MP4, WebM, or MOV · Processed locally on your GPU</div>
+              </div>
+            </div>
+
+            <!-- Error / Status Notice -->
+            <div id="stage-notice" class="stage-notice" hidden></div>
+          </div>
+
+          <!-- Playback & Transport Bar -->
+          <div class="transport-bar">
+            <div class="transport-left">
+              <button id="btn-play-pause" class="icon-btn" type="button" title="Play / Pause (Space)" aria-label="Play or pause">
+                <svg id="icon-pause" width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+                  <rect x="3" y="2.5" width="3.5" height="11" rx="1" />
+                  <rect x="9.5" y="2.5" width="3.5" height="11" rx="1" />
+                </svg>
+                <svg id="icon-play" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" hidden>
+                  <path d="M4 2.5L13.5 8L4 13.5V2.5Z" />
+                </svg>
+              </button>
+              <button id="btn-step-frame" class="icon-btn" type="button" title="Step +1 source frame" aria-label="Step one source frame">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+                  <path d="M3 3L10.5 8L3 13V3Z" />
+                  <rect x="11.5" y="3" width="2" height="10" rx="0.6" />
+                </svg>
+              </button>
+              <button id="btn-step-sub" class="btn-subtle mono" type="button" title="Step interpolated sub-frame phase α">
+                α +0.25
+              </button>
+            </div>
+
+            <!-- Video File Scrubber (visible when Video File active) -->
+            <div id="video-scrubber-wrap" class="scrubber-wrap" hidden>
+              <span id="video-time-curr" class="mono muted">0:00</span>
+              <input id="video-scrubber" type="range" min="0" max="1000" value="0" aria-label="Video timeline" />
+              <span id="video-time-dur" class="mono muted">0:00</span>
+            </div>
+
+            <!-- Synthetic Phase Scrubber (visible when Synthetic Scene active) -->
+            <div id="synth-status-wrap" class="scrubber-wrap">
+              <span class="phase-label muted">Phase α</span>
+              <div class="phase-track" aria-hidden="true">
+                <div id="phase-fill" class="phase-fill"></div>
+              </div>
+              <span id="phase-readout" class="mono">0.00</span>
+            </div>
+
+            <div class="transport-right">
+              <span class="transport-lbl">Speed</span>
+              <div class="mini-seg" role="group" aria-label="Playback speed">
+                <button class="mini-btn" data-speed="0.25" type="button">0.25×</button>
+                <button class="mini-btn" data-speed="0.5" type="button">0.5×</button>
+                <button class="mini-btn active" data-speed="1" type="button">1×</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Real-Time Performance Telemetry Strip -->
+          <div class="telemetry-strip" aria-label="Real-time performance telemetry">
+            <div class="metric">
+              <span class="metric-label">Frame Rate</span>
+              <div class="metric-val mono">
+                <span id="tel-src-fps">20</span>
+                <span class="arrow">→</span>
+                <span id="tel-out-fps" class="accent-green">60</span>
+                <span class="unit">FPS</span>
+                <span id="tel-mult" class="mult-tag">3.0×</span>
+              </div>
+            </div>
+
+            <div class="metric">
+              <span class="metric-label">GPU Flow / Synth</span>
+              <div class="metric-val mono">
+                <span id="tel-flow-ms">0.0</span><span class="unit">ms</span>
+                <span class="muted">/</span>
+                <span id="tel-synth-ms" class="accent-cyan">0.0</span><span class="unit">ms</span>
+              </div>
+            </div>
+
+            <div class="metric">
+              <span class="metric-label">HUD Locked</span>
+              <div class="metric-val mono">
+                <span id="tel-hud-pct">0</span><span class="unit">%</span>
+              </div>
+            </div>
+
+            <div class="metric">
+              <span class="metric-label">Mean Motion</span>
+              <div class="metric-val mono">
+                <span id="tel-motion-px">0.0</span><span class="unit">px/f</span>
+              </div>
+            </div>
+
+            <div class="metric">
+              <span class="metric-label">Scene Cuts</span>
+              <div class="metric-val mono">
+                <span id="tel-cuts">0</span>
+                <span id="tel-cut-status" class="cut-pill">IDLE</span>
+              </div>
+            </div>
+
+            <div class="sparkline-cell">
+              <canvas id="telemetry-sparkline" class="sparkline-canvas"></canvas>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Inspector Rail -->
+        <aside id="inspector-rail" class="inspector-rail" aria-label="Upscaler controls">
+          <!-- Section 1: Rate & Timing -->
+          <div class="panel-section">
+            <div class="section-head">
+              <h2>Frame Rate Target</h2>
+              <span id="cadence-summary" class="mono muted">3× · 60 FPS</span>
+            </div>
+
+            <div class="rate-grid" role="group" aria-label="Upscale multiplier or target FPS">
+              <button class="chip-btn" data-rate="2x" type="button">2×</button>
+              <button class="chip-btn active" data-rate="3x" type="button">3×</button>
+              <button class="chip-btn" data-rate="4x" type="button">4×</button>
+              <button class="chip-btn" data-rate="60fps" type="button">60 FPS</button>
+              <button class="chip-btn" data-rate="120fps" type="button">120 FPS</button>
+            </div>
+
+            <div id="sim-fps-control" class="control-row">
+              <div class="control-label-row">
+                <label for="slider-sim-fps">Simulated Source FPS</label>
+                <span id="val-sim-fps" class="mono">20 FPS</span>
+              </div>
+              <input id="slider-sim-fps" type="range" min="10" max="30" step="2" value="20" />
+              <div class="range-hints mono">
+                <span>10</span><span>15</span><span>20</span><span>24</span><span>30</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Section 2: Interpolation Algorithm -->
+          <div class="panel-section">
+            <div class="section-head">
+              <h2>Interpolation Engine</h2>
+            </div>
+
+            <div class="dual-select">
+              <div class="field">
+                <label for="select-right-mode">Upscaled (Right)</label>
+                <select id="select-right-mode">
+                  <option value="uiAware" selected>UI-Aware Flow</option>
+                  <option value="rife">RIFE Neural (WebGPU)</option>
+                  <option value="dense">Dense Flow</option>
+                  <option value="blend">Linear Blend</option>
+                  <option value="original">Original</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="select-left-mode">Reference (Left)</label>
+                <select id="select-left-mode">
+                  <option value="original" selected>Original</option>
+                  <option value="uiAware">UI-Aware Flow</option>
+                  <option value="rife">RIFE Neural (WebGPU)</option>
+                  <option value="blend">Linear Blend</option>
+                  <option value="dense">Dense Flow</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- RIFE Neural ONNX WebGPU Loader (Pixel / Mobile Friendly) -->
+            <div class="rife-box">
+              <div class="rife-head">
+                <span class="rife-title">RIFE Neural (.onnx)</span>
+                <span id="rife-provider-badge" class="rife-badge mono">NOT LOADED</span>
+              </div>
+              <button id="btn-load-rife" class="btn-secondary full-width" type="button">
+                Load RIFE .onnx from Downloads
+              </button>
+              <input id="rife-file-input" type="file" hidden />
+              <div id="rife-status" class="rife-status muted">
+                Pick a RIFE v4.15-lite / v4.25-lite .onnx file to run neural interpolation via WebGPU.
+              </div>
+              <div class="control-row">
+                <div class="control-label-row">
+                  <label>RIFE Resolution (Pixel Speed)</label>
+                  <span id="val-rife-ms" class="mono muted">—</span>
+                </div>
+                <div class="seg-group" role="group" aria-label="RIFE neural inference resolution">
+                  <button class="chip-btn active" data-rife-height="360" type="button">360p Fast</button>
+                  <button class="chip-btn" data-rife-height="480" type="button">480p</button>
+                  <button class="chip-btn" data-rife-height="720" type="button">720p</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label-row">
+                <label for="slider-hud-lock">Static HUD Protection</label>
+                <span id="val-hud-lock" class="mono">100%</span>
+              </div>
+              <input id="slider-hud-lock" type="range" min="0" max="100" value="100" />
+            </div>
+
+            <div class="control-row">
+              <div class="control-label-row">
+                <label for="slider-sharpness">Text & Vector Sharpness</label>
+                <span id="val-sharpness" class="mono">85%</span>
+              </div>
+              <input id="slider-sharpness" type="range" min="0" max="100" value="85" />
+            </div>
+
+            <div class="control-row">
+              <div class="control-label-row">
+                <label for="slider-scenecut">Scene-Cut Threshold</label>
+                <span id="val-scenecut" class="mono">0.145</span>
+              </div>
+              <input id="slider-scenecut" type="range" min="0.06" max="0.30" step="0.005" value="0.145" />
+            </div>
+
+            <div class="control-row">
+              <div class="control-label-row">
+                <label>Motion Search Range</label>
+              </div>
+              <div class="seg-group" role="group" aria-label="Motion search range">
+                <button class="chip-btn" data-radius="1" type="button">Fast</button>
+                <button class="chip-btn active" data-radius="2" type="button">Balanced</button>
+                <button class="chip-btn" data-radius="3" type="button">Wide</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Section 3: Comparison & Diagnostics -->
+          <div class="panel-section">
+            <div class="section-head">
+              <h2>Inspection & Overlays</h2>
+            </div>
+
+            <div class="control-row">
+              <div class="seg-group" role="group" aria-label="Comparison view layout">
+                <button class="chip-btn active" data-layout="split" type="button">Split Wipe</button>
+                <button class="chip-btn" data-layout="full" type="button">Full View</button>
+                <button class="chip-btn" data-layout="sideBySide" type="button">Side-by-Side</button>
+              </div>
+            </div>
+
+            <div class="overlay-grid" role="group" aria-label="Diagnostic overlays">
+              <button class="chip-btn active" data-overlay="none" type="button">Clean</button>
+              <button class="chip-btn" data-overlay="vectors" type="button">Vectors</button>
+              <button class="chip-btn" data-overlay="heatmap" type="button">Flow Map</button>
+              <button class="chip-btn" data-overlay="hudMask" type="button">HUD Mask</button>
+              <button class="chip-btn" data-overlay="occlusion" type="button">Occlusions</button>
+            </div>
+
+            <label class="toggle-row" for="toggle-loupe">
+              <span>3× Pixel Inspector Loupe</span>
+              <input id="toggle-loupe" type="checkbox" />
+            </label>
+          </div>
+
+          <!-- Section 4: Video Output Export -->
+          <div class="panel-section">
+            <div class="section-head">
+              <h2>Export Upscaled Video</h2>
+            </div>
+
+            <div class="dual-select">
+              <div class="field">
+                <label for="select-export-fps">Output FPS</label>
+                <select id="select-export-fps">
+                  <option value="60" selected>60 FPS</option>
+                  <option value="90">90 FPS</option>
+                  <option value="120">120 FPS</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="select-export-bitrate">Bitrate</label>
+                <select id="select-export-bitrate">
+                  <option value="10">10 Mbps</option>
+                  <option value="16" selected>16 Mbps</option>
+                  <option value="24">24 Mbps</option>
+                </select>
+              </div>
+            </div>
+
+            <label class="toggle-row" for="toggle-export-split">
+              <span>Include A/B Split & Overlays</span>
+              <input id="toggle-export-split" type="checkbox" />
+            </label>
+
+            <div class="export-actions">
+              <button id="btn-record-panel" class="btn-primary full-width" type="button">
+                <span class="rec-dot" aria-hidden="true"></span>
+                <span id="record-panel-label">Start Recording (WebM)</span>
+              </button>
+              <button id="btn-export-file" class="btn-secondary full-width" type="button" disabled>
+                Export Loaded File (Frame-Exact)
+              </button>
+            </div>
+
+            <div id="export-progress-wrap" class="export-progress" hidden>
+              <div class="export-progress-head">
+                <span id="export-progress-label" class="mono">Exporting...</span>
+                <button id="btn-cancel-export" class="link-btn" type="button">Cancel</button>
+              </div>
+              <div class="progress-track">
+                <div id="export-progress-bar" class="progress-bar"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Hardware Footer -->
+          <footer class="hw-footer">
+            <div class="hw-row">
+              <span class="muted">Pipeline</span>
+              <span id="hw-precision" class="mono">WebGL2 · RGBA16F</span>
+            </div>
+            <div id="hw-gpu" class="hw-gpu muted">Detecting GPU...</div>
+          </footer>
+        </aside>
+      </main>
+    </div>
+
+    <video id="hidden-video" playsinline muted loop crossorigin="anonymous" hidden></video>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

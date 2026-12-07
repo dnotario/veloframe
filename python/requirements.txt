@@ -1,0 +1,7 @@
+# Choose the ONNX Runtime wheel matching your GPU:
+#   NVIDIA CUDA:          onnxruntime-gpu
+#   Windows DirectML:     onnxruntime-directml
+#   Apple Silicon / CPU:  onnxruntime
+onnxruntime>=1.19.0
+opencv-python>=4.9.0
+numpy>=1.26.0
