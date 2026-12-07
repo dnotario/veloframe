@@ -187,6 +187,7 @@ class VeloFrameApp {
       // RIFE ONNX WebGPU loader controls
       btnLoadBuiltinRife: document.getElementById('btn-load-builtin-rife'),
       btnLoadRife: document.getElementById('btn-load-rife'),
+      btnBenchRife: document.getElementById('btn-bench-rife'),
       rifeFileInput: document.getElementById('rife-file-input'),
       rifeProviderBadge: document.getElementById('rife-provider-badge'),
       rifeStatus: document.getElementById('rife-status'),
@@ -426,6 +427,42 @@ class VeloFrameApp {
       this._handleLoadRifeSource(url, fname);
     });
     this.dom.btnLoadRife?.addEventListener('click', () => this.dom.rifeFileInput?.click());
+    this.dom.btnBenchRife?.addEventListener('click', async () => {
+      if (this._rifeLoading) return;
+      if (!this.rife.isReady) {
+        const [url, fname] = getBuiltinVeloModel();
+        await this._handleLoadRifeSource(url, fname);
+        if (!this.rife.isReady) return;
+      }
+      const status = this.dom.rifeStatus;
+      const badge = this.dom.rifeProviderBadge;
+      if (status) status.textContent = 'Benchmarking 4 WebGPU modes (NHWC/NCHW × GraphCap)…';
+      try {
+        const out = await this.rife.benchmarkWebGpuModes();
+        const summary = out.results
+          .map((r) => `${r.short}: ${r.ms !== null ? `${r.ms.toFixed(1)}ms` : r.err}`)
+          .join(' · ');
+        if (badge) {
+          badge.textContent = `${out.provider} · ${out.dtype}`;
+          badge.className = 'rife-badge mono ready';
+        }
+        if (status) {
+          status.textContent = out.winner
+            ? `Auto-tuned → ${out.winner.short} (${out.winner.ms.toFixed(1)}ms) | ${summary}`
+            : `Bench: ${summary}`;
+        }
+        this.rife.resetSnapshots();
+        if (this._isSynthetic()) {
+          this._seedSyntheticPair();
+        } else if (this.videoEl.readyState >= 2) {
+          this.rife.pushSourceSnapshot(this.videoEl);
+          this.rife.pushSourceSnapshot(this.videoEl);
+          this._scheduleRifeForCurrentPair(true);
+        }
+      } catch (err) {
+        if (status) status.textContent = `Bench failed: ${err.message}`;
+      }
+    });
     this.dom.rifeFileInput?.addEventListener('change', (e) => {
       const file = e.target.files?.[0];
       if (file) {
